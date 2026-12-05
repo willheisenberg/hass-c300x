@@ -10,7 +10,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import DoorEntryConfigEntry
+from .const import CONF_NAMES
 from .entity import DoorEntryEntity
+from .openwebnet import parse_names
 from .sip import SipBusy, SipError
 
 _LOGGER = logging.getLogger(__name__)
@@ -19,11 +21,22 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(
     hass: HomeAssistant, entry: DoorEntryConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    async_add_entities([DoorCamera(entry)])
+    gateway = entry.runtime_data
+    names = parse_names(entry.options.get(CONF_NAMES, ""))
+    multiple = len(gateway.stations) > 1
+    async_add_entities(
+        DoorCamera(entry, station, i == 0, names.get(station, f"Station {station}") if multiple else None)
+        for i, station in enumerate(gateway.stations)
+    )
 
 
 class DoorCamera(DoorEntryEntity, Camera):
     """Every live view is a call to the door station (its screen and camera light turn on).
+
+    While the door station rings, the camera shows the visitor without answering (early media).
+
+    One camera per door station (option "door stations"); the gateway has one call at a time, so
+    viewing one station ends the idle call to another.
 
     Still images never start a call, so the 10 s polling of the dashboard cards does not
     wake the door station up: they show the last image of the last call. Use the "refresh
@@ -34,9 +47,13 @@ class DoorCamera(DoorEntryEntity, Camera):
     _attr_frame_interval = 0.1  # the door station sends 10 images/s
     content_type = "image/jpeg"
 
-    def __init__(self, entry: DoorEntryConfigEntry) -> None:
-        DoorEntryEntity.__init__(self, entry, "camera")
+    def __init__(self, entry: DoorEntryConfigEntry, station: str, main: bool, name: str | None) -> None:
+        # the main camera keeps the key of the single-station versions (same entity)
+        DoorEntryEntity.__init__(self, entry, "camera" if main else f"camera_{station}")
         Camera.__init__(self)
+        self.station = station
+        self._attr_name = name
+        self._attr_extra_state_attributes = {"address": station}
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -44,15 +61,21 @@ class DoorCamera(DoorEntryEntity, Camera):
 
     @property
     def is_streaming(self) -> bool:
-        return self.gateway.in_call
+        return self.gateway.station_video_active(self.station)
 
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
-        return self.gateway.current_image()
+        return self.gateway.current_image(self.station)
+
+    async def _next_image(self) -> bytes | None:
+        return await self.gateway.next_image(station=self.station)
 
     async def handle_async_mjpeg_stream(self, request: web.Request) -> web.StreamResponse | None:
+        if self.gateway.early_video and self.gateway.early_station == self.station:
+            # the door station rings: its video is already coming in
+            return await async_get_still_stream(request, self._next_image, self.content_type, 0)
         try:
-            async with self.gateway.session():
-                return await async_get_still_stream(request, self.gateway.next_image, self.content_type, 0)
+            async with self.gateway.session(self.station):
+                return await async_get_still_stream(request, self._next_image, self.content_type, 0)
         except SipBusy:
             _LOGGER.warning("Door station busy (ringing or in use), no live view")
         except (SipError, ssl.SSLError, OSError, TimeoutError) as err:

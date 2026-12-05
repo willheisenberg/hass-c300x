@@ -13,8 +13,10 @@ from custom_components.doorentry.const import (
     CONF_DEVADDR,
     CONF_GATEWAY_ID,
     CONF_LOCKS,
+    CONF_NAMES,
     CONF_OPEN_PASSWORD,
     CONF_SIP_ACCOUNT,
+    CONF_SIP_PASSWORD,
     CONF_STAIR_LIGHT,
     CONF_TALK_GAIN,
     DOMAIN,
@@ -34,7 +36,7 @@ def eliot():
         client.plants.return_value = {"42": "Maison"}
         client.gateway_id.return_value = GATEWAY_ID
         client.gateway.return_value = {"PswOpen": "12345", "IpAddress": "192.0.2.10"}
-        client.sip_accounts.return_value = ["other@x", ACCOUNT]
+        client.sip_accounts.return_value = {"other@x": "pw-other", ACCOUNT: "pw-ha"}
         client.sign_certificate.return_value = ("CERT", "CA")
         with patch("custom_components.doorentry.credentials.generate_key_and_csr", return_value=("KEY", "CSR")):
             yield client
@@ -66,6 +68,7 @@ async def test_full_flow(hass: HomeAssistant, eliot, local_ok) -> None:
     assert data[CONF_GATEWAY_ID] == GATEWAY_ID
     assert data[CONF_OPEN_PASSWORD] == "12345"
     assert data[CONF_SIP_ACCOUNT] == ACCOUNT  # the Home Assistant account is preferred
+    assert data[CONF_SIP_PASSWORD] == "pw-ha"  # digest password for the cloud proxy
     assert CONF_PASSWORD not in data  # not remembered by default
     eliot.create_sip_account.assert_not_called()
     eliot.sign_certificate.assert_awaited_once_with(ACCOUNT, "CSR")
@@ -79,12 +82,14 @@ async def test_remember_password(hass: HomeAssistant, eliot, local_ok) -> None:
 
 
 async def test_creates_account_when_none(hass: HomeAssistant, eliot, local_ok) -> None:
-    eliot.sip_accounts.return_value = []
+    # the password of a new account is only known after listing the accounts again
+    eliot.sip_accounts.side_effect = [{}, {"new@x": "pw-new"}]
     eliot.create_sip_account.return_value = "new@x"
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
     result = await hass.config_entries.flow.async_configure(result["flow_id"], LOGIN)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {CONF_HOST: "192.0.2.10"})
     assert result["data"][CONF_SIP_ACCOUNT] == "new@x"
+    assert result["data"][CONF_SIP_PASSWORD] == "pw-new"
 
 
 async def test_invalid_auth(hass: HomeAssistant, eliot) -> None:
@@ -147,3 +152,15 @@ async def test_options(hass: HomeAssistant, config_entry) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert config_entry.options[CONF_LOCKS] == "20, 21"
     assert config_entry.options[CONF_TALK_GAIN] == 12
+
+
+async def test_options_names(hass: HomeAssistant, config_entry) -> None:
+    config_entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(config_entry.entry_id)
+    options = {CONF_DEVADDR: "20", CONF_LOCKS: "20", CONF_TALK_GAIN: 18, CONF_NAMES: "21 Haustür"}
+    result = await hass.config_entries.options.async_configure(result["flow_id"], options)
+    assert result["errors"] == {"base": "invalid_names"}
+    options[CONF_NAMES] = "21 = Haustür; 30=Tor 1"
+    result = await hass.config_entries.options.async_configure(result["flow_id"], options)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert config_entry.options[CONF_NAMES] == "21=Haustür, 30=Tor 1"

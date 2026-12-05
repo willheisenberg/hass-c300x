@@ -1,7 +1,7 @@
-"""Binary sensors: door station ringing, call in progress."""
+"""Binary sensors: door station ringing, call in progress, cloud connection."""
 from __future__ import annotations
 
-from homeassistant.components.binary_sensor import BinarySensorEntity
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
 from homeassistant.const import EntityCategory
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
@@ -16,7 +16,7 @@ from .openwebnet import DoorEvent
 async def async_setup_entry(
     hass: HomeAssistant, entry: DoorEntryConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    async_add_entities([RingingSensor(entry), CallSensor(entry)])
+    async_add_entities([RingingSensor(entry), CallSensor(entry), CloudSensor(entry)])
 
 
 class RingingSensor(MonitorEntity, BinarySensorEntity):
@@ -34,7 +34,7 @@ class RingingSensor(MonitorEntity, BinarySensorEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self.async_on_remove(self.gateway.monitor.add_listener(self._on_event))
+        self.async_on_remove(self.gateway.add_listener(self._on_event))
         self.async_on_remove(self._cancel_timeout)
 
     @callback
@@ -61,7 +61,7 @@ class RingingSensor(MonitorEntity, BinarySensorEntity):
 
 
 class CallSensor(DoorEntryEntity, BinarySensorEntity):
-    """Our own call to the door station (live view, snapshot, speaker)."""
+    """A call with the door station: ours (live view, snapshot, speaker) or the answered doorbell call."""
 
     _attr_translation_key = "call"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -75,4 +75,23 @@ class CallSensor(DoorEntryEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool:
-        return self.gateway.in_call
+        return self.gateway.call_active
+
+
+class CloudSensor(DoorEntryEntity, BinarySensorEntity):
+    """Registration on the BTicino cloud SIP proxy, where the doorbell call arrives."""
+
+    _attr_translation_key = "cloud"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, entry: DoorEntryConfigEntry) -> None:
+        super().__init__(entry, "cloud")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self.gateway.add_state_listener(self.async_write_ha_state))
+
+    @property
+    def is_on(self) -> bool:
+        return self.gateway.cloud_connected

@@ -11,6 +11,9 @@ CONF_PLANT_ID: Final = "plant_id"
 CONF_GATEWAY_ID: Final = "gateway_id"
 CONF_OPEN_PASSWORD: Final = "open_password"  # PswOpen, OpenWebNet password
 CONF_SIP_ACCOUNT: Final = "sip_account"
+CONF_SIP_PASSWORD: Final = "sip_password"  # digest password for the cloud SIP proxy
+# Alternative to the password: MD5(user:realm:password), as stored by the app (imported accounts)
+CONF_SIP_HA1: Final = "sip_ha1"
 CONF_CERT: Final = "certificate"
 CONF_KEY: Final = "private_key"
 CONF_CA: Final = "ca_chain"
@@ -20,6 +23,10 @@ CONF_DEVADDR: Final = "devaddr"
 CONF_LOCKS: Final = "locks"
 CONF_STAIR_LIGHT: Final = "stair_light"
 CONF_TALK_GAIN: Final = "talk_gain"
+# "21=Front door, 230=Gate 1": names by bus address (door station of a ring, lock of an opening)
+CONF_NAMES: Final = "names"
+CONF_RECORD_CALLS: Final = "record_calls"  # save the visitor audio of answered calls as WAV
+RECORDINGS_DIR: Final = "doorentry_recordings"
 
 # Single door station: dev=2, P=0 → DEVADDR 20, door lock *8*19*20## (verified)
 DEFAULT_DEVADDR: Final = "20"

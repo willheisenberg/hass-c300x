@@ -25,8 +25,10 @@ from .const import (
     CONF_GATEWAY_ID,
     CONF_KEY,
     CONF_LOCKS,
+    CONF_NAMES,
     CONF_OPEN_PASSWORD,
     CONF_PLANT_ID,
+    CONF_RECORD_CALLS,
     CONF_REMEMBER,
     CONF_SIP_ACCOUNT,
     CONF_STAIR_LIGHT,
@@ -38,7 +40,7 @@ from .const import (
 )
 from .credentials import async_fetch_credentials
 from .eliot import EliotAuthError, EliotClient, EliotError
-from .openwebnet import AuthError, test_connection
+from .openwebnet import AuthError, parse_addresses, parse_names, test_connection
 from .sip import SipError, make_ssl_context, open_connection
 
 _LOGGER = logging.getLogger(__name__)
@@ -195,22 +197,31 @@ class DoorEntryConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 def _addresses(value: str) -> list[str]:
-    return [a.strip() for a in value.replace(";", ",").split(",") if a.strip()]
+    return parse_addresses(value)
 
 
 class DoorEntryOptionsFlow(OptionsFlow):
-    """Door station address, locks, stair light, talk volume."""
+    """Door station address, locks, stair light, names, talk volume."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            values = [user_input[CONF_DEVADDR], *_addresses(user_input.get(CONF_LOCKS, ""))]
+            stations = _addresses(user_input[CONF_DEVADDR])
+            values = [*stations, *_addresses(user_input.get(CONF_LOCKS, ""))]
             if user_input.get(CONF_STAIR_LIGHT):
                 values.append(user_input[CONF_STAIR_LIGHT])
-            if not all(v.strip().isdigit() for v in values):
+            try:
+                names = parse_names(user_input.get(CONF_NAMES, ""))
+            except ValueError:
+                names = None
+            if not stations or not all(v.strip().isdigit() for v in values):
                 errors["base"] = "invalid_address"
+            elif names is None:
+                errors["base"] = "invalid_names"
             else:
+                user_input[CONF_NAMES] = ", ".join(f"{a}={n}" for a, n in names.items())
                 user_input[CONF_LOCKS] = ", ".join(_addresses(user_input.get(CONF_LOCKS, "")))
+                user_input[CONF_DEVADDR] = ", ".join(stations)
                 user_input[CONF_TALK_GAIN] = int(user_input[CONF_TALK_GAIN])
                 return self.async_create_entry(data=user_input)
         options = self.config_entry.options
@@ -218,8 +229,12 @@ class DoorEntryOptionsFlow(OptionsFlow):
             vol.Required(CONF_DEVADDR, default=options.get(CONF_DEVADDR, DEFAULT_DEVADDR)): str,
             vol.Optional(CONF_LOCKS, default=options.get(CONF_LOCKS, DEFAULT_LOCKS)): str,
             vol.Optional(CONF_STAIR_LIGHT, description={"suggested_value": options.get(CONF_STAIR_LIGHT)}): str,
+            vol.Optional(
+                CONF_NAMES, description={"suggested_value": options.get(CONF_NAMES)}
+            ): str,
             vol.Required(CONF_TALK_GAIN, default=options.get(CONF_TALK_GAIN, DEFAULT_TALK_GAIN)): NumberSelector(
                 NumberSelectorConfig(min=0, max=36, step=1, unit_of_measurement="dB")
             ),
+            vol.Optional(CONF_RECORD_CALLS, default=options.get(CONF_RECORD_CALLS, False)): bool,
         })
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

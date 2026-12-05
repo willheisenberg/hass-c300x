@@ -20,6 +20,7 @@ from custom_components.doorentry.const import (
     CONF_OPEN_PASSWORD,
     CONF_PLANT_ID,
     CONF_SIP_ACCOUNT,
+    CONF_SIP_PASSWORD,
     DOMAIN,
 )
 
@@ -60,6 +61,7 @@ def entry_data(cert: str, key: str) -> dict:
         CONF_HOST: "192.0.2.10",
         CONF_OPEN_PASSWORD: "12345",
         CONF_SIP_ACCOUNT: ACCOUNT,
+        CONF_SIP_PASSWORD: "sip-secret",
         CONF_CERT: cert,
         CONF_KEY: key,
         CONF_CA: cert,
@@ -78,5 +80,6 @@ def mock_gateway():
         patch("custom_components.doorentry.test_connection", AsyncMock()) as own,
         patch("custom_components.doorentry.gateway.DoorGateway.test_sip", AsyncMock()),
         patch("custom_components.doorentry.openwebnet.OpenWebNetMonitor.start"),
+        patch("custom_components.doorentry.cloud.CloudSip.start", AsyncMock()),
     ):
         yield own

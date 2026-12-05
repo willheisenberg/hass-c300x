@@ -63,21 +63,26 @@
     "step": {
       "init": {
         "data": {
-          "devaddr": "Adresse de la platine",
+          "devaddr": "Platines de rue",
           "locks": "Adresses des serrures",
           "stair_light": "Adresse de l'éclairage d'escalier",
-          "talk_gain": "Gain du haut-parleur"
+          "talk_gain": "Gain du haut-parleur",
+          "names": "Noms",
+          "record_calls": "Enregistrer les appels décrochés"
         },
         "data_description": {
-          "devaddr": "Platine à appeler pour la vidéo et l'audio (20 pour une seule platine).",
+          "devaddr": "Adresses des platines avec caméra, séparées par des virgules (une entité caméra chacune), la principale en premier : c'est elle qui sert pour le haut-parleur et le bouton d'actualisation de l'image. 20 pour une seule platine ; une sonnerie indique l'adresse de sa platine dans l'événement sonnette.",
           "locks": "Séparées par des virgules ; un bouton par serrure (20 = serrure de la platine principale).",
           "stair_light": "Laisser vide si vous n'en avez pas.",
-          "talk_gain": "Amplification des messages diffusés sur le haut-parleur de la platine."
+          "talk_gain": "Amplification des messages diffusés sur le haut-parleur de la platine.",
+          "names": "Facultatif, par exemple 21=Porte d'entrée, 230=Portail 1. Le numéro est l'adresse bus indiquée dans l'attribut address des événements sonnette et porte (platine qui sonne, serrure ouverte) ; le nom apparaît dans l'attribut name.",
+          "record_calls": "Enregistre ce que dit le visiteur pendant un appel décroché depuis Home Assistant, en fichier WAV dans le dossier doorentry_recordings de la configuration. Désactivé par défaut : enregistrer des personnes peut nécessiter leur accord."
         }
       }
     },
     "error": {
-      "invalid_address": "Les adresses sont des nombres, par exemple 20 ou 21."
+      "invalid_address": "Les adresses sont des nombres, par exemple 20 ou 21.",
+      "invalid_names": "Écrivez les noms sous la forme adresse=nom, séparés par des virgules, par exemple 21=Porte d'entrée, 230=Portail 1."
     }
   },
   "entity": {
@@ -87,6 +92,9 @@
       },
       "call": {
         "name": "Appel en cours"
+      },
+      "cloud": {
+        "name": "Connexion cloud"
       }
     },
     "button": {
@@ -101,6 +109,12 @@
       },
       "refresh_image": {
         "name": "Rafraîchir l'image"
+      },
+      "answer": {
+        "name": "Décrocher"
+      },
+      "hang_up": {
+        "name": "Raccrocher"
       }
     },
     "event": {
@@ -155,6 +169,12 @@
     },
     "renewal_failed": {
       "message": "Le certificat SIP a expiré et le cloud BTicino est injoignable pour le renouveler ; nouvel essai plus tard."
+    },
+    "sip_password_missing": {
+      "message": "Reconnectez-vous : le mot de passe SIP du cloud BTicino manque."
+    },
+    "not_ringing": {
+      "message": "Impossible de décrocher : {error}"
     }
   },
   "issues": {

@@ -27,6 +27,8 @@ async def async_setup_entry(
     if stair_light := entry.options.get(CONF_STAIR_LIGHT):
         entities.append(StairLightButton(entry, stair_light))
     entities.append(RefreshImageButton(entry))
+    if entry.runtime_data.cloud:  # the doorbell call only reaches us through the cloud
+        entities += [AnswerButton(entry), HangUpButton(entry)]
     async_add_entities(entities)
 
 
@@ -63,6 +65,37 @@ class StairLightButton(DoorEntryEntity, ButtonEntity):
     async def async_press(self) -> None:
         try:
             await self.gateway.stair_light(self._where)
+        except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
+            raise _command_error(err) from err
+
+
+class AnswerButton(DoorEntryEntity, ButtonEntity):
+    """Pick up the doorbell call (the indoor unit and the phones stop ringing)."""
+
+    _attr_translation_key = "answer"
+
+    def __init__(self, entry: DoorEntryConfigEntry) -> None:
+        super().__init__(entry, "answer")
+
+    async def async_press(self) -> None:
+        try:
+            await self.gateway.answer()
+        except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="not_ringing",
+                                     translation_placeholders={"error": str(err)}) from err
+
+
+class HangUpButton(DoorEntryEntity, ButtonEntity):
+    """End the doorbell call, or decline it while it rings (the other devices keep ringing)."""
+
+    _attr_translation_key = "hang_up"
+
+    def __init__(self, entry: DoorEntryConfigEntry) -> None:
+        super().__init__(entry, "hang_up")
+
+    async def async_press(self) -> None:
+        try:
+            await self.gateway.hang_up()
         except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
             raise _command_error(err) from err
 

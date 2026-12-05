@@ -126,9 +126,10 @@ class EliotClient:
         # need_token 0 = regular login (1 is only for the association)
         return await self._json("GET", f"/eliot/plants/{plant_id}/gateway/{gateway_id}", headers={"need_token": "0"})
 
-    async def sip_accounts(self, plant_id: str, gateway_id: str) -> list[str]:
+    async def sip_accounts(self, plant_id: str, gateway_id: str) -> dict[str, str]:
+        """SIP accounts of the gateway with their digest password (``SipPassword``, "" if absent)."""
         users = await self._json("GET", f"/eliot/sip/users/plants/{plant_id}/gateway/{gateway_id}")
-        return [u["SipAccount"] for u in users or [] if u.get("SipAccount")]
+        return {u["SipAccount"]: u.get("SipPassword") or "" for u in users or [] if u.get("SipAccount")}
 
     async def create_sip_account(self, gateway_id: str, email: str, device_id: str) -> str:
         account = f"{email.replace('@', '-')}-{device_id}@{gateway_id}.bs.iotleg.com"

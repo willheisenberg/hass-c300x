@@ -16,7 +16,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 
 from .h264 import NAL_IDR, NAL_PPS, NAL_SPS, H264Depacketizer, nal_type
-from .sip import SipBusy, SipConnection, SipError, SipMessage
+from .sip import SipBusy, SipConnection, SipError, SipMessage, SipNotFound
 from .srtp import SrtpContext, new_inline_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -113,37 +113,18 @@ async def _bind_pair(loop: asyncio.AbstractEventLoop, proto: _Rtp) -> tuple[list
     raise SipError("No free UDP port pair for RTP")
 
 
-class DoorCall:
-    """One established call. Use :meth:`start`, then :meth:`hangup`."""
+class VideoStream:
+    """H264 from SRTP packets: NAL units to listeners, each one starting with a keyframe."""
 
-    def __init__(self, conn: SipConnection, devaddr: str) -> None:
-        self.conn = conn
-        self.devaddr = devaddr
-        self.ended = asyncio.Event()
+    def __init__(self) -> None:
         self._depacketizer = H264Depacketizer()
-        self._video = _Rtp(self._on_video)
-        self._audio = _Rtp(None)
-        self._transports: list[asyncio.BaseTransport] = []
-        self._audio_key = new_inline_key()
-        self._video_key = new_inline_key()
-        self._audio_dst: tuple[str, int] | None = None
-        self._audio_pt = SPEEX_PT
-        self._call_id = str(uuid.uuid4())
-        self._from_tag = uuid.uuid4().hex[:10]
-        self._cseq = 1
-        self._to = f"<{conn.target}>"
-        self._remote_uri = conn.target
-        self._routes: list[str] = []
-        self._sip_task: asyncio.Task | None = None
         # SPS/PPS + frames since the last IDR, replayed to late listeners so they decode right away
         self._params: dict[int, bytes] = {}
         self._gop: list[bytes] | None = None
         # listener → has it received a keyframe yet (P-frames without reference decode as garbage)
         self._nal_listeners: dict[Callable[[bytes], None], bool] = {}
 
-    # -- media -----------------------------------------------------------------------------------
-
-    def _on_video(self, packet: bytes) -> None:
+    def on_packet(self, packet: bytes) -> None:
         for nal in self._depacketizer.push(packet):
             kind = nal_type(nal)
             if kind in (NAL_SPS, NAL_PPS):
@@ -164,7 +145,7 @@ class DoorCall:
                     listener(nal)
                     self._nal_listeners[listener] = True
 
-    def add_video_listener(self, listener: Callable[[bytes], None]) -> Callable[[], None]:
+    def add_listener(self, listener: Callable[[bytes], None]) -> Callable[[], None]:
         """Receive Annex-B NAL units, starting with a keyframe."""
         synced = len(self._params) == 2 and self._gop is not None
         if synced:
@@ -172,6 +153,39 @@ class DoorCall:
                 listener(nal)
         self._nal_listeners[listener] = synced
         return lambda: self._nal_listeners.pop(listener, None)
+
+    def clear(self) -> None:
+        self._nal_listeners.clear()
+
+
+class DoorCall:
+    """One established call. Use :meth:`start`, then :meth:`hangup`."""
+
+    def __init__(self, conn: SipConnection, devaddr: str) -> None:
+        self.conn = conn
+        self.devaddr = devaddr
+        self.ended = asyncio.Event()
+        self.video = VideoStream()
+        self._video = _Rtp(self.video.on_packet)
+        self._audio = _Rtp(None)
+        self._transports: list[asyncio.BaseTransport] = []
+        self._audio_key = new_inline_key()
+        self._video_key = new_inline_key()
+        self._audio_dst: tuple[str, int] | None = None
+        self._audio_pt = SPEEX_PT
+        self._call_id = str(uuid.uuid4())
+        self._from_tag = uuid.uuid4().hex[:10]
+        self._cseq = 1
+        self._to = f"<{conn.target}>"
+        self._remote_uri = conn.target
+        self._routes: list[str] = []
+        self._sip_task: asyncio.Task | None = None
+
+    # -- media -----------------------------------------------------------------------------------
+
+    def add_video_listener(self, listener: Callable[[bytes], None]) -> Callable[[], None]:
+        """Receive Annex-B NAL units, starting with a keyframe."""
+        return self.video.add_listener(listener)
 
     @property
     def can_talk(self) -> bool:
@@ -251,6 +265,8 @@ class DoorCall:
             await self.conn.send(self._request("ACK", self.conn.target, self._cseq, branch=branch))
             if resp.status in (486, 600):
                 raise SipBusy(resp.first_line)
+            if resp.status == 404:
+                raise SipNotFound(f"INVITE refused: {resp.first_line}")
             raise SipError(f"INVITE refused: {resp.first_line}")
 
         self._to = resp.header("To") or self._to
@@ -331,4 +347,4 @@ class DoorCall:
         for transport in self._transports:
             transport.close()
         self._transports = []
-        self._nal_listeners.clear()
+        self.video.clear()

@@ -1,16 +1,31 @@
-"""Gateway hub: door commands, one shared call at a time, ring events (no Home Assistant imports)."""
+"""Gateway hub: door commands, one shared call at a time, ring events (no Home Assistant imports).
+
+Ring events come from two sources: the OpenWebNet monitor (local bus frames, knows the door station
+address) and the cloud SIP registration (the doorbell INVITE). The first one to report a ring fires
+it, the other is ignored until the ring ends. The cloud INVITE comes 50-80 ms before the bus frame:
+while the monitor is up, a cloud ring waits RING_MERGE seconds for the bus frame, so the event carries
+the door station address.
+"""
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
+import re
 import ssl
+import time
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 
 from .call import DoorCall
+from .cloud import CloudSip, RingCall
+from .const import RING_TIMEOUT
+from .early import EarlyVideo
 from .media import JpegDecoder, PcmSource
-from .openwebnet import OpenWebNetMonitor
-from .sip import SipConnection, open_connection, send_frames
+from .openwebnet import DoorEvent, OpenWebNetMonitor
+from .sip import TARGET_USERS, SipBusy, SipConnection, SipError, SipNotFound, open_connection, send_frames
+from .speex import write_wav
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -19,6 +34,14 @@ _LOGGER = logging.getLogger(__name__)
 CALL_LINGER = 5.0
 TALK_DELAY = 1.5
 MAX_CALL_DURATION = 180.0
+# How long a cloud ring waits for the bus frame (with the door station address) before firing alone
+RING_MERGE = 1.0
+# An indoor unit frame *8*19*4<unit>## waits this long for the lock frame that follows it (~150 ms live)
+DOOR_MERGE = 1.0
+# The bus ring frame waits this long for the frame naming the door station (*8*9#1#4*<station>##)
+STATION_WAIT = 1.0
+# 4<unit> = an indoor unit, 4 alone = the gateway (opened from the app)
+INDOOR_UNIT = re.compile(r"^4(\d{3})?$")
 
 
 class DoorGateway:
@@ -33,14 +56,36 @@ class DoorGateway:
         password: str,
         devaddr: str,
         ffmpeg: str,
+        sip_password: str | None = None,
+        sip_ha1: str | None = None,
+        record_dir: str | None = None,
+        stations: list[str] | None = None,
     ) -> None:
         self.host = host
         self.gateway_id = gateway_id
         self.sip_account = sip_account
-        self.devaddr = devaddr
+        self.devaddr = devaddr  # main door station: speaker, refresh button
+        # every door station with a camera, the main one first
+        self.stations = [devaddr, *(s for s in stations or [] if s != devaddr)]
         self._ssl = ssl_context
         self._ffmpeg = ffmpeg
         self.monitor = OpenWebNetMonitor(host, password)
+        self.monitor.add_listener(self._on_monitor_event)
+        self.monitor.add_state_listener(self._notify_state)
+        self.cloud: CloudSip | None = None
+        if sip_password or sip_ha1:
+            self.cloud = CloudSip(
+                gateway_id, sip_account, sip_password, ssl_context, ha1=sip_ha1,
+                on_ring=self._on_cloud_ring, on_ring_end=self._on_cloud_ring_end,
+                on_state=lambda _up: self._notify_state(),
+            )
+        self._listeners: list[Callable[[DoorEvent], None]] = []
+        self._state_listeners: list[Callable[[], None]] = []
+        self._ring_started: float | None = None
+        self._pending_ring: asyncio.Task | None = None
+        self._pending_door: tuple[DoorEvent, asyncio.TimerHandle] | None = None
+        self._held_ring: tuple[DoorEvent, asyncio.TimerHandle] | None = None
+        self.target_user = TARGET_USERS[0]  # SIP user of the gateway, switched on a 404
 
         self._lock = asyncio.Lock()
         self._conn: SipConnection | None = None
@@ -49,18 +94,322 @@ class DoorGateway:
         self._users = 0
         self._linger: asyncio.Task | None = None
         self._watchdog: asyncio.Task | None = None
-        self.last_image: bytes | None = None
+        self.last_image: bytes | None = None  # of any station
+        self.images: dict[str, bytes] = {}  # last image of each station
+        self._ring_station: str | None = None  # the station of the ringing call, once the bus named it
         self._call_listeners: list[Callable[[], None]] = []
+        # Video while the door station rings (cloud early media): call id, receiver, decoder
+        self._early: tuple[str, EarlyVideo, JpegDecoder] | None = None
+        self._early_task: asyncio.Task | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._ring_call: RingCall | None = None  # the cloud ring, while it rings
+        self._answered: str | None = None  # call id of the ring we answered
+        self._answered_watchdog: asyncio.Task | None = None
+        # Visitor audio of the answered call, saved as WAV in record_dir when the call ends (opt-in)
+        self.record_dir = record_dir
+        self._recording: tuple[str, list[bytes], int, str] | None = None  # call id, RTP packets, pt, file name
+        self.last_recording: str | None = None
+
+    # -- events (monitor + cloud) ----------------------------------------------------------------
+
+    async def start(self) -> None:
+        self.monitor.start()
+        if self.cloud:
+            await self.cloud.start()
+
+    @property
+    def connected(self) -> bool:
+        """At least one ring source is up."""
+        return self.monitor.connected or (self.cloud is not None and self.cloud.connected)
+
+    @property
+    def cloud_connected(self) -> bool:
+        return self.cloud is not None and self.cloud.connected
+
+    def add_listener(self, listener: Callable[[DoorEvent], None]) -> Callable[[], None]:
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    def add_state_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
+        self._state_listeners.append(listener)
+        return lambda: self._state_listeners.remove(listener)
+
+    def _notify_state(self) -> None:
+        for listener in list(self._state_listeners):
+            listener()
+
+    def _dispatch(self, event: DoorEvent) -> None:
+        for listener in list(self._listeners):
+            listener(event)
+
+    def _on_monitor_event(self, event: DoorEvent) -> None:
+        if event.kind == "ring":
+            self._hold_ring(event)
+        elif event.kind == "ring_station":
+            if held := self._take_held_ring():
+                self._ring(dataclasses.replace(held, address=event.address))
+        elif event.kind == "ring_end":
+            self._flush_held_ring()
+            self._ring_end(event)
+        elif event.kind == "door_open":
+            self._door_open(event)
+        else:
+            self._dispatch(event)
+
+    def _door_open(self, event: DoorEvent) -> None:
+        pending = self._take_pending_door()
+        if INDOOR_UNIT.match(event.address or ""):
+            if pending:
+                self._dispatch(pending)
+            handle = asyncio.get_running_loop().call_later(DOOR_MERGE, self._flush_pending_door)
+            self._pending_door = (event, handle)
+            return
+        if pending:
+            event = dataclasses.replace(event, source=pending.address)
+        self._dispatch(event)
+
+    def _hold_ring(self, event: DoorEvent) -> None:
+        """Wait for the frame naming the door station, fire with the ring frame's address without it."""
+        self._cancel_pending_ring()
+        if self._held_ring:
+            return
+        handle = asyncio.get_running_loop().call_later(STATION_WAIT, self._flush_held_ring)
+        self._held_ring = (event, handle)
+
+    def _take_held_ring(self) -> DoorEvent | None:
+        if not self._held_ring:
+            return None
+        event, handle = self._held_ring
+        handle.cancel()
+        self._held_ring = None
+        return event
+
+    def _flush_held_ring(self) -> None:
+        if event := self._take_held_ring():
+            self._ring(event)
+
+    def _take_pending_door(self) -> DoorEvent | None:
+        if not self._pending_door:
+            return None
+        event, handle = self._pending_door
+        handle.cancel()
+        self._pending_door = None
+        return event
+
+    def _flush_pending_door(self) -> None:
+        if event := self._take_pending_door():
+            self._dispatch(event)
+
+    def _on_cloud_ring(self, call: RingCall) -> None:
+        self._ring_call = call
+        if self._early is None:
+            self._ring_station = None  # named by the bus frames that follow
+        if (m := re.match(r"<?sips?:([^@>]+)@", call.caller)) and m.group(1) in TARGET_USERS:
+            self.target_user = m.group(1)  # the gateway calls from its own user
+        if self._early is None and (self._early_task is None or self._early_task.done()):
+            self._early_task = asyncio.create_task(self._start_early(call))
+        event = DoorEvent("ring", None, f"cloud INVITE from {call.caller}")
+        if not self.monitor.connected:
+            self._ring(event)
+        elif self._pending_ring is None:
+            self._pending_ring = asyncio.create_task(self._ring_after(event, RING_MERGE))
+
+    async def _ring_after(self, event: DoorEvent, delay: float) -> None:
+        await asyncio.sleep(delay)
+        self._pending_ring = None
+        self._ring(event)
+
+    def _cancel_pending_ring(self) -> None:
+        if self._pending_ring and self._pending_ring is not asyncio.current_task():
+            self._pending_ring.cancel()
+        self._pending_ring = None
+
+    def _on_cloud_ring_end(self, call_id: str, reason: str) -> None:
+        if self._ring_call and self._ring_call.call_id == call_id:
+            self._ring_call = None
+        if self._answered == call_id:
+            self._answered = None
+            if self._answered_watchdog and self._answered_watchdog is not asyncio.current_task():
+                self._answered_watchdog.cancel()
+            self._answered_watchdog = None
+            _LOGGER.debug("Answered door call ended (%s)", reason)
+        task = asyncio.create_task(self._stop_early(call_id))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        self._cancel_pending_ring()
+        self._ring_end(DoorEvent("ring_end", None, f"cloud {reason}"))
+
+    def _ring(self, event: DoorEvent) -> None:
+        if event.address is not None:
+            self._cancel_pending_ring()
+        now = asyncio.get_running_loop().time()
+        # Safety net: a missed end of ring must not swallow the next ring
+        if self._ring_started is not None and now - self._ring_started < RING_TIMEOUT:
+            return
+        self._ring_started = now
+        if event.address is not None:
+            self._ring_station = event.address
+            if self._early:
+                self._notify()  # the video moves to the camera of that station
+        self._dispatch(event)
+
+    def _ring_end(self, event: DoorEvent) -> None:
+        if self._ring_started is None:
+            return
+        self._ring_started = None
+        self._dispatch(event)
+
+    # -- video while ringing -----------------------------------------------------------------------
+
+    @property
+    def early_video(self) -> bool:
+        """The door station video of the ringing call is being received (nobody answered)."""
+        return self._early is not None
+
+    async def _start_early(self, call: RingCall) -> None:
+        if self.cloud is None or not self.cloud.local_ip or self.in_call:
+            return
+        early = EarlyVideo(self.cloud.local_ip)
+        decoder: JpegDecoder | None = None
+        try:
+            answer = await early.start(call.sdp)
+            if answer is None:
+                _LOGGER.debug("Ring INVITE has no usable video, no early media")
+                return
+            decoder = JpegDecoder(self._ffmpeg)
+            await decoder.start()
+            early.video.add_listener(decoder.feed)
+            self._early = (call.call_id, early, decoder)
+            if not await self.cloud.send_early_media(call.call_id, answer):
+                await self._stop_early(call.call_id)  # the ring ended meanwhile
+                return
+            _LOGGER.debug("Early media requested for ring %s", call.call_id)
+            self._notify()
+        except Exception:  # never let the video break the doorbell
+            _LOGGER.exception("Could not start the video of the ringing call")
+            if self._early and self._early[0] == call.call_id:
+                await self._stop_early(call.call_id)
+        finally:
+            if self._early is None or self._early[1] is not early:
+                await early.stop()
+                if decoder:
+                    await decoder.stop()
+
+    async def _stop_early(self, call_id: str | None = None) -> None:
+        if self._early_task and not self._early_task.done() and self._early_task is not asyncio.current_task():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._early_task
+        if self._early is None or (call_id is not None and self._early[0] != call_id):
+            return
+        _call_id, early, decoder = self._early
+        self._early = None
+        await early.stop()
+        await decoder.stop()
+        await self._save_recording(_call_id)
+        if decoder.latest:
+            self.last_image = self.images[self.early_station] = decoder.latest
+        self._ring_station = None
+        self._notify()
+
+    @property
+    def early_station(self) -> str:
+        """Station of the ringing call's video (the main one until the bus names it)."""
+        return self._ring_station if self._ring_station in self.stations else self.devaddr
+
+    # -- answer / hang up the ring ---------------------------------------------------------------
+
+    @property
+    def answered(self) -> bool:
+        """We picked up the doorbell call (cloud)."""
+        return self._answered is not None
+
+    @property
+    def call_active(self) -> bool:
+        """A call with the door station is up: ours (live view, speaker) or the answered doorbell call."""
+        return self.in_call or self.answered
+
+    async def answer(self) -> None:
+        """Pick up the ringing doorbell call. The other devices stop ringing."""
+        call = self._ring_call
+        if self.cloud is None or call is None or call.call_id not in self.cloud.ringing:
+            raise SipError("Nothing is ringing")
+        if self._early_task and not self._early_task.done():
+            await asyncio.gather(self._early_task, return_exceptions=True)
+        if self._early is None or self._early[0] != call.call_id:
+            await self._start_early(call)  # the video failed to start: try again now
+        if self._early is None or self._early[0] != call.call_id:
+            raise SipError("No media for the door call")
+        if not await self.cloud.answer(call.call_id, self._early[1].answer_sdp()):
+            raise SipError("The ring is over")
+        self._answered = call.call_id
+        self._ring_call = None
+        if self.record_dir:
+            packets: list[bytes] = []
+            self._early[1].add_audio_listener(packets.append)
+            name = time.strftime("door_call_%Y%m%d_%H%M%S.wav")
+            self._recording = (call.call_id, packets, self._early[1].audio_pt, name)
+        self._cancel_pending_ring()
+        self._ring_end(DoorEvent("ring_end", None, "answered by Home Assistant"))
+        self._answered_watchdog = asyncio.create_task(self._end_answered_after(call.call_id, MAX_CALL_DURATION))
+        _LOGGER.debug("Door call %s answered", call.call_id)
+        self._notify()
+
+    async def _save_recording(self, call_id: str) -> None:
+        if self._recording is None or self._recording[0] != call_id or not self.record_dir:
+            return
+        _call_id, packets, audio_pt, name = self._recording
+        self._recording = None
+        path = Path(self.record_dir) / name
+
+        def write() -> float:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return write_wav(str(path), packets, audio_pt)
+
+        try:
+            seconds = await asyncio.to_thread(write)
+        except Exception:
+            _LOGGER.exception("Could not save the recording of the door call")
+            return
+        self.last_recording = str(path)
+        _LOGGER.info("Door call recorded: %s (%.1f s from %d packets)", path, seconds, len(packets))
+
+    async def _end_answered_after(self, call_id: str, delay: float) -> None:
+        await asyncio.sleep(delay)
+        if self._answered == call_id and self.cloud:
+            _LOGGER.debug("Door call reached %.0f s, hanging up", delay)
+            await self.cloud.hangup(call_id)
+
+    async def hang_up(self) -> None:
+        """End the answered doorbell call, decline the ringing one, or end our own call."""
+        if self.cloud and self._answered:
+            await self.cloud.hangup(self._answered)
+        elif self.cloud and self._ring_call:
+            await self.cloud.reject(self._ring_call.call_id)
+        else:
+            await self.hangup()
 
     # -- commands --------------------------------------------------------------------------------
 
+    def _target_users(self) -> list[str]:
+        return [self.target_user, *(u for u in TARGET_USERS if u != self.target_user)]
+
+    async def _send_frames(self, frames: list[str]) -> None:
+        for user in self._target_users():
+            try:
+                await send_frames(self.host, self.gateway_id, self.sip_account, self._ssl, frames, user)
+            except SipNotFound:
+                # 404 comes on the first MESSAGE, before anything was executed: safe to resend
+                _LOGGER.debug("Gateway does not know sip:%s, trying the next user", user)
+                continue
+            self.target_user = user
+            return
+        raise SipError("The gateway refused every target user (404)")
+
     async def open_door(self, where: str) -> None:
-        await send_frames(self.host, self.gateway_id, self.sip_account, self._ssl,
-                          [f"*8*19*{where}##", f"*8*20*{where}##"])
+        await self._send_frames([f"*8*19*{where}##", f"*8*20*{where}##"])
 
     async def stair_light(self, where: str) -> None:
-        await send_frames(self.host, self.gateway_id, self.sip_account, self._ssl,
-                          [f"*8*21*{where}##", f"*8*22*{where}##"])
+        await self._send_frames([f"*8*21*{where}##", f"*8*22*{where}##"])
 
     async def test_sip(self) -> None:
         conn = await open_connection(self.host, self.gateway_id, self.sip_account, self._ssl)
@@ -80,18 +429,29 @@ class DoorGateway:
         for listener in list(self._call_listeners):
             listener()
 
-    @contextlib.asynccontextmanager
-    async def session(self) -> AsyncIterator[DoorCall]:
-        """Use the call to the door station, starting it if needed.
+    @property
+    def call_station(self) -> str | None:
+        """Station of our own call, if one is up."""
+        return self._call.devaddr if self.in_call else None
 
-        Raises :class:`~.sip.SipBusy` while the door station is ringing.
+    @contextlib.asynccontextmanager
+    async def session(self, station: str | None = None) -> AsyncIterator[DoorCall]:
+        """Use the call to the door station (the main one by default), starting it if needed.
+
+        An idle call to another station (lingering) is ended first. Raises :class:`~.sip.SipBusy`
+        while the door station is ringing or while someone uses the call to another station.
         """
+        station = station or self.devaddr
         async with self._lock:
             if self._linger:
                 self._linger.cancel()
                 self._linger = None
+            if self.in_call and self._call.devaddr != station:
+                if self._users:
+                    raise SipBusy(f"In use by door station {self._call.devaddr}")
+                await self._end_call_locked()
             if not self.in_call:
-                await self._start_call()
+                await self._start_call(station)
             self._users += 1
             call = self._call
         try:
@@ -101,20 +461,30 @@ class DoorGateway:
             if self._users == 0 and not call.ended.is_set():
                 self._linger = asyncio.create_task(self._hangup_after(CALL_LINGER))
 
-    async def _start_call(self) -> None:
-        conn = await open_connection(self.host, self.gateway_id, self.sip_account, self._ssl)
-        call = DoorCall(conn, self.devaddr)
-        try:
-            await call.start()
-        except BaseException:
-            await conn.close()
-            raise
+    async def _start_call(self, station: str) -> None:
+        users = self._target_users()
+        for user in users:
+            conn = await open_connection(self.host, self.gateway_id, self.sip_account, self._ssl, user)
+            call = DoorCall(conn, station)
+            try:
+                await call.start()
+            except SipNotFound:
+                await conn.close()
+                if user == users[-1]:
+                    raise
+                _LOGGER.debug("Gateway does not know sip:%s, trying the next user", user)
+                continue
+            except BaseException:
+                await conn.close()
+                raise
+            self.target_user = user
+            break
         decoder = JpegDecoder(self._ffmpeg)
         await decoder.start()
         call.add_video_listener(decoder.feed)
         self._conn, self._call, self._decoder = conn, call, decoder
         self._watchdog = asyncio.create_task(self._watch(call, decoder, conn))
-        _LOGGER.debug("Call to door station %s established", self.devaddr)
+        _LOGGER.debug("Call to door station %s established", station)
         self._notify()
 
     async def _watch(self, call: DoorCall, decoder: JpegDecoder, conn: SipConnection) -> None:
@@ -129,14 +499,17 @@ class DoorGateway:
         except asyncio.CancelledError:
             pass
         finally:
-            await call.hangup()
-            await decoder.stop()
-            await conn.close()
-            if decoder.latest:
-                self.last_image = decoder.latest
-            if self._call is call:
-                self._call = self._decoder = self._conn = None
-            self._notify()
+            await self._end_call(call, decoder, conn)
+
+    async def _end_call(self, call: DoorCall, decoder: JpegDecoder, conn: SipConnection) -> None:
+        await call.hangup()
+        await decoder.stop()
+        await conn.close()
+        if decoder.latest:
+            self.last_image = self.images[call.devaddr] = decoder.latest
+        if self._call is call:
+            self._call = self._decoder = self._conn = None
+        self._notify()
 
     async def _hangup_after(self, delay: float) -> None:
         await asyncio.sleep(delay)
@@ -144,48 +517,89 @@ class DoorGateway:
 
     async def hangup(self) -> None:
         async with self._lock:
-            watchdog, self._watchdog = self._watchdog, None
-            if self._linger and self._linger is not asyncio.current_task():
-                self._linger.cancel()
-            self._linger = None
-            if watchdog:
-                watchdog.cancel()
-                await asyncio.gather(watchdog, return_exceptions=True)
+            await self._end_call_locked()
+
+    async def _end_call_locked(self) -> None:
+        watchdog, self._watchdog = self._watchdog, None
+        if self._linger and self._linger is not asyncio.current_task():
+            self._linger.cancel()
+        self._linger = None
+        if watchdog:
+            watchdog.cancel()
+            await asyncio.gather(watchdog, return_exceptions=True)
+        # a watchdog cancelled before it ran never reaches its cleanup
+        if self._call is not None and self._decoder is not None and self._conn is not None:
+            await self._end_call(self._call, self._decoder, self._conn)
 
     # -- video -----------------------------------------------------------------------------------
 
-    def current_image(self) -> bytes | None:
-        if self._decoder and self._decoder.latest:
-            return self._decoder.latest
-        return self.last_image
+    @property
+    def video_active(self) -> bool:
+        """Live video is coming in: our own call, or the ringing call (early media)."""
+        return self.in_call or self.early_video
 
-    async def next_image(self, timeout: float = 10) -> bytes | None:
-        """Wait for a new frame of the current call, None if the call is over."""
-        decoder = self._decoder
-        if not decoder or not self.in_call:
+    def station_video_active(self, station: str) -> bool:
+        return self._live_decoder(station) is not None
+
+    def _live_decoder(self, station: str | None = None) -> JpegDecoder | None:
+        """Decoder of the live video (of ``station``, or of any station when None)."""
+        if self._decoder and self.in_call and station in (None, self._call.devaddr):
+            return self._decoder
+        if self._early and station in (None, self.early_station):
+            return self._early[2]
+        return None
+
+    def current_image(self, station: str | None = None) -> bytes | None:
+        decoder = self._live_decoder(station)
+        if decoder and decoder.latest:
+            return decoder.latest
+        return self.last_image if station is None else self.images.get(station)
+
+    async def next_image(self, timeout: float = 10, station: str | None = None) -> bytes | None:
+        """Wait for a new frame of the live video, None once it is over."""
+        decoder = self._live_decoder(station)
+        if not decoder:
             return None
+
+        def live() -> bool:
+            return self._live_decoder(station) is decoder
+
         previous = decoder.latest
         async with decoder.frame_ready:
             try:
                 await asyncio.wait_for(
-                    decoder.frame_ready.wait_for(lambda: decoder.latest is not previous or not self.in_call),
+                    decoder.frame_ready.wait_for(lambda: decoder.latest is not previous or not live()),
                     timeout,
                 )
             except TimeoutError:
                 return None
-        return decoder.latest if self.in_call else None
+        return decoder.latest if live() else None
 
-    async def snapshot(self, timeout: float = 15) -> bytes | None:
-        """Fresh image: calls the door station if no call is running."""
-        async with self.session():
+    async def snapshot(self, timeout: float = 15, station: str | None = None) -> bytes | None:
+        """Fresh image: the ringing call's video if any, else calls the door station."""
+        if self.early_video and station in (None, self.early_station):
+            return self.current_image() if self._early[2].latest else await self.next_image(timeout)
+        station = station or self.devaddr
+        async with self.session(station):
             if self._decoder and self._decoder.latest:
                 return self._decoder.latest
-            return await self.next_image(timeout)
+            return await self.next_image(timeout, station)
 
     # -- audio -----------------------------------------------------------------------------------
 
     async def talk(self, source: str, encoder_factory: Callable[[], object], gain_db: float = 18) -> float:
-        """Play an ffmpeg-readable source on the door station speaker. Returns seconds sent."""
+        """Play an ffmpeg-readable source on the door station speaker. Returns seconds sent.
+
+        In the answered doorbell call if there is one, else in our own call to the door station.
+        """
+        if self._answered and self._early:
+            encoder = encoder_factory()
+            try:
+                sent = await self._early[1].send_audio(PcmSource(self._ffmpeg, source, gain_db).frames(),
+                                                       encoder.encode)
+            finally:
+                encoder.close()
+            return sent * 0.02
         fresh = not self.in_call
         async with self.session() as call:
             if fresh:
@@ -198,5 +612,18 @@ class DoorGateway:
         return sent * 0.02
 
     async def close(self) -> None:
+        if self._answered_watchdog:
+            self._answered_watchdog.cancel()
+        if self.cloud and self._answered:
+            with contextlib.suppress(Exception):
+                await self.cloud.hangup(self._answered)
+        self._cancel_pending_ring()
+        if self._early_task:
+            self._early_task.cancel()
+        await self._stop_early()
+        self._take_pending_door()
+        self._take_held_ring()
         await self.monitor.stop()
+        if self.cloud:
+            await self.cloud.stop()
         await self.hangup()

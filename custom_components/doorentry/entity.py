@@ -28,12 +28,12 @@ class DoorEntryEntity(Entity):
 
 
 class MonitorEntity(DoorEntryEntity):
-    """Entity fed by the OpenWebNet monitor: unavailable while it is disconnected."""
+    """Entity fed by the ring sources (OpenWebNet monitor, cloud SIP): unavailable while both are down."""
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self.async_on_remove(self.gateway.monitor.add_state_listener(self.async_write_ha_state))
+        self.async_on_remove(self.gateway.add_state_listener(self.async_write_ha_state))
 
     @property
     def available(self) -> bool:
-        return self.gateway.monitor.connected
+        return self.gateway.connected

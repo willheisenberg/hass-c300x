@@ -18,7 +18,10 @@ from dataclasses import dataclass, field
 
 SIP_PORT = 5061
 USER_AGENT = "HomeAssistant-DoorEntry"
-TARGET_USER = "c300x"
+# SIP user of the gateway itself: "c300x" in the app and on older firmware, "MHT" on firmware 3.2.5
+# (the other one gets 404). The doorbell INVITE comes from it, so the cloud ring tells which one.
+TARGET_USERS = ("c300x", "MHT")
+TARGET_USER = TARGET_USERS[0]
 
 
 class SipError(Exception):
@@ -27,6 +30,10 @@ class SipError(Exception):
 
 class SipBusy(SipError):
     """The door station is busy (it is ringing or already in a call)."""
+
+
+class SipNotFound(SipError):
+    """404: the gateway does not know this target user."""
 
 
 def make_ssl_context(cert_pem: str, key_pem: str, ca_pem: str) -> ssl.SSLContext:
@@ -105,12 +112,15 @@ class SipMessage:
 class SipConnection:
     """One TLS connection registered on the gateway."""
 
-    def __init__(self, host: str, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext) -> None:
+    def __init__(
+        self, host: str, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext,
+        target_user: str = TARGET_USER,
+    ) -> None:
         self.host = host
         self.domain = f"{gateway_id}.bs.iotleg.com"
         self.sip_account = sip_account
         self.username = sip_account.split("@", 1)[0]
-        self.target = f"sip:{TARGET_USER}@{self.domain}"
+        self.target = f"sip:{target_user}@{self.domain}"
         self._ssl = ssl_context
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -155,13 +165,15 @@ class SipConnection:
         self._writer.write(raw.encode())
         await self._writer.drain()
 
-    async def receive(self, timeout: float) -> SipMessage:
+    async def receive(self, timeout: float | None) -> SipMessage:
         if not self._reader:
             raise SipError("Not connected")
         try:
             while True:
                 head = await asyncio.wait_for(self._reader.readuntil(b"\r\n\r\n"), timeout)
-                if head.strip():  # skip CRLF keep-alives (RFC 5626)
+                # CRLF keep-alives (RFC 5626) can precede a message: drop them
+                head = head.lstrip(b"\r\n")
+                if head:
                     break
             length = re.search(rb"^(?:Content-Length|l)\s*:\s*(\d+)", head, re.IGNORECASE | re.MULTILINE)
             body = b""
@@ -252,13 +264,17 @@ class SipConnection:
             extra=["Content-Type: text/plain"], body=body,
         ))
         resp = await self.wait_response("MESSAGE", 5)
+        if resp.status == 404:
+            raise SipNotFound(f"MESSAGE refused: {resp.first_line}")
         if not 200 <= resp.status < 300:
             raise SipError(f"MESSAGE refused: {resp.first_line}")
 
 
-async def open_connection(host: str, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext) -> SipConnection:
+async def open_connection(
+    host: str, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext, target_user: str = TARGET_USER,
+) -> SipConnection:
     """Connect and register."""
-    conn = SipConnection(host, gateway_id, sip_account, ssl_context)
+    conn = SipConnection(host, gateway_id, sip_account, ssl_context, target_user)
     await conn.connect()
     try:
         await conn.register()
@@ -269,10 +285,11 @@ async def open_connection(host: str, gateway_id: str, sip_account: str, ssl_cont
 
 
 async def send_frames(
-    host: str, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext, frames: list[str]
+    host: str, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext, frames: list[str],
+    target_user: str = TARGET_USER,
 ) -> None:
     """Send OpenWebNet frames as SIP MESSAGEs on a short-lived connection."""
-    conn = await open_connection(host, gateway_id, sip_account, ssl_context)
+    conn = await open_connection(host, gateway_id, sip_account, ssl_context, target_user)
     try:
         for i, frame in enumerate(frames):
             if i:

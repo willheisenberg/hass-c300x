@@ -1,4 +1,4 @@
-"""BTicino Door Entry (Classe 300X): local doorbell, door lock, camera and speaker."""
+"""BTicino Door Entry (Classe 300X): doorbell (local and cloud SIP), door lock, camera and speaker."""
 from __future__ import annotations
 
 import datetime as dt
@@ -22,16 +22,20 @@ from .const import (
     CONF_GATEWAY_ID,
     CONF_KEY,
     CONF_OPEN_PASSWORD,
+    CONF_RECORD_CALLS,
     CONF_SIP_ACCOUNT,
+    CONF_SIP_HA1,
+    CONF_SIP_PASSWORD,
     DEFAULT_DEVADDR,
     DOMAIN,
+    RECORDINGS_DIR,
     RENEW_BEFORE,
     RENEW_CHECK_INTERVAL,
 )
 from .credentials import async_renew, certificate_expiry
 from .eliot import EliotAuthError, EliotError
 from .gateway import DoorGateway
-from .openwebnet import AuthError, test_connection
+from .openwebnet import AuthError, parse_addresses, test_connection
 from .sip import SipError, make_ssl_context
 
 _LOGGER = logging.getLogger(__name__)
@@ -127,7 +131,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: DoorEntryConfigEntry) ->
     ):
         raise ConfigEntryAuthFailed(translation_domain=DOMAIN, translation_key="invalid_open_password")
 
+    # Entries created before cloud SIP support have no digest password: fetch it (re-authentication
+    # if the account password is not remembered)
+    if not entry.data.get(CONF_SIP_PASSWORD) and not entry.data.get(CONF_SIP_HA1) and (
+        not can_renew or renewed or await _async_renew(hass, entry) is not None
+        or not entry.data.get(CONF_SIP_PASSWORD)
+    ):
+        raise ConfigEntryAuthFailed(translation_domain=DOMAIN, translation_key="sip_password_missing")
+
     data = entry.data
+    stations = parse_addresses(entry.options.get(CONF_DEVADDR, DEFAULT_DEVADDR)) or [DEFAULT_DEVADDR]
     ssl_context = await hass.async_add_executor_job(make_ssl_context, data[CONF_CERT], data[CONF_KEY], data[CONF_CA])
     gateway = DoorGateway(
         host=data[CONF_HOST],
@@ -135,8 +148,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: DoorEntryConfigEntry) ->
         sip_account=data[CONF_SIP_ACCOUNT],
         ssl_context=ssl_context,
         password=data[CONF_OPEN_PASSWORD],
-        devaddr=entry.options.get(CONF_DEVADDR, DEFAULT_DEVADDR),
+        devaddr=stations[0],
+        stations=stations,
         ffmpeg=get_ffmpeg_manager(hass).binary,
+        sip_password=data.get(CONF_SIP_PASSWORD),
+        sip_ha1=data.get(CONF_SIP_HA1),
+        record_dir=hass.config.path(RECORDINGS_DIR) if entry.options.get(CONF_RECORD_CALLS) else None,
     )
     try:
         await gateway.test_sip()
@@ -148,7 +165,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DoorEntryConfigEntry) ->
         ) from err
 
     entry.runtime_data = gateway
-    gateway.monitor.start()
+    await gateway.start()
     entry.async_on_unload(gateway.close)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
 

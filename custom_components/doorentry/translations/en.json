@@ -63,21 +63,26 @@
     "step": {
       "init": {
         "data": {
-          "devaddr": "Door station address",
+          "devaddr": "Door stations",
           "locks": "Lock addresses",
           "stair_light": "Stair light address",
-          "talk_gain": "Speaker gain"
+          "talk_gain": "Speaker gain",
+          "names": "Names",
+          "record_calls": "Record answered calls"
         },
         "data_description": {
-          "devaddr": "Address of the door station to call for video and audio (20 for a single door station).",
+          "devaddr": "Addresses of the door stations with a camera, separated by commas (one camera entity each), the main one first: it is used for the speaker and the refresh image button. 20 for a single door station; a ring shows the address of its station in the doorbell event.",
           "locks": "Comma-separated; one button per lock (20 = lock of the main door station).",
           "stair_light": "Leave empty if you have none.",
-          "talk_gain": "Amplification of the messages played on the door station speaker."
+          "talk_gain": "Amplification of the messages played on the door station speaker.",
+          "names": "Optional, for example 21=Front door, 230=Gate 1. The number is the bus address shown as attribute address of the doorbell and door events (door station of a ring, lock of an opening); the name appears as attribute name.",
+          "record_calls": "Saves what the visitor says during a call answered from Home Assistant as a WAV file in the folder doorentry_recordings of the configuration. Off by default: recording people may require their consent."
         }
       }
     },
     "error": {
-      "invalid_address": "Addresses are numbers, for example 20 or 21."
+      "invalid_address": "Addresses are numbers, for example 20 or 21.",
+      "invalid_names": "Write the names as address=name, separated by commas, for example 21=Front door, 230=Gate 1."
     }
   },
   "entity": {
@@ -87,6 +92,9 @@
       },
       "call": {
         "name": "Call in progress"
+      },
+      "cloud": {
+        "name": "Cloud connection"
       }
     },
     "button": {
@@ -101,6 +109,12 @@
       },
       "refresh_image": {
         "name": "Refresh image"
+      },
+      "answer": {
+        "name": "Answer"
+      },
+      "hang_up": {
+        "name": "Hang up"
       }
     },
     "event": {
@@ -155,6 +169,12 @@
     },
     "renewal_failed": {
       "message": "The SIP certificate has expired and the BTicino cloud cannot be reached to renew it; retrying later."
+    },
+    "sip_password_missing": {
+      "message": "Sign in again: the SIP password for the BTicino cloud is missing."
+    },
+    "not_ringing": {
+      "message": "Cannot answer: {error}"
     }
   },
   "issues": {

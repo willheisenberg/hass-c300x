@@ -29,11 +29,36 @@ M32 = 0xFFFFFFFF
 
 # *8*1#<mode>#4#<address>*10## : mode 1 = door station ringing, 5 = our own "auto-on" call
 RING = re.compile(r"^\*8\*1#1#\d+#(\d+)\*\d+##$")
+# *8*9#<mode>#4*<station>## follows the ring frame (0-300 ms live): the door station that rings. The
+# ring frame always names the first station (21 on a 4-station installation), this one names the
+# right one. Mode 5 = our own camera call (auto-on), not a ring.
+RING_STATION = re.compile(r"^\*8\*9#1#\d+\*(\d+)##$")
 # *8*3#<mode>#4*<x>## : end of call (420 = unanswered ring)
 CALL_END = re.compile(r"^\*8\*3#(\d+)#\d+\*\d+##$")
 # *#8**35*<state>*0*0## : global call state, 0 = idle
 CALL_STATE = re.compile(r"^\*#8\*\*35\*(\d+)\*")
 DOOR = re.compile(r"^\*8\*19\*(\d+)##$")
+
+
+def parse_addresses(value: str) -> list[str]:
+    """"21, 22; 210" → ["21", "22", "210"] (duplicates dropped, order kept)."""
+    return list(dict.fromkeys(a.strip() for a in (value or "").replace(";", ",").split(",") if a.strip()))
+
+
+def parse_names(value: str) -> dict[str, str]:
+    """"21=Front door, 230=Gate 1" (also ";" and ":") → {"21": "Front door", "230": "Gate 1"}.
+
+    Raises ValueError on an entry without a numeric address and a name.
+    """
+    names: dict[str, str] = {}
+    for item in re.split(r"[,;]", value or ""):
+        if not item.strip():
+            continue
+        m = re.fullmatch(r"\s*(\d+)\s*[=:]\s*(\S.*?)\s*", item)
+        if not m:
+            raise ValueError(item)
+        names[m.group(1)] = m.group(2)
+    return names
 
 
 class AuthError(Exception):
@@ -186,14 +211,18 @@ async def test_connection(host: str, password: str) -> None:
 class DoorEvent:
     """Decoded monitor frame."""
 
-    kind: str  # "ring", "ring_end", "door_open"
+    kind: str  # "ring", "ring_station", "ring_end", "door_open"
     address: str | None
     frame: str
+    # door_open: the indoor unit (*8*19*4<unit>##) or app (*8*19*4##) frame right before the lock frame
+    source: str | None = None
 
 
 def parse_frame(frame: str) -> DoorEvent | None:
     if m := RING.match(frame):
         return DoorEvent("ring", m.group(1), frame)
+    if m := RING_STATION.match(frame):
+        return DoorEvent("ring_station", m.group(1), frame)
     if (m := CALL_END.match(frame)) and m.group(1) == "1":
         return DoorEvent("ring_end", None, frame)
     if (m := CALL_STATE.match(frame)) and m.group(1) == "0":

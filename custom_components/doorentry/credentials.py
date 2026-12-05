@@ -17,6 +17,7 @@ from .const import (
     CONF_OPEN_PASSWORD,
     CONF_PLANT_ID,
     CONF_SIP_ACCOUNT,
+    CONF_SIP_PASSWORD,
 )
 from .eliot import EliotClient, EliotError, generate_key_and_csr
 
@@ -41,12 +42,15 @@ async def async_fetch_credentials(
         gateway = await client.gateway(plant_id, gateway_id)
         accounts = await client.sip_accounts(plant_id, gateway_id)
         # Reusing an existing account with a new key is what was validated on a real gateway
+        names = list(accounts)
         account = next(
-            (a for a in accounts if a == prefer_account),
-            next((a for a in accounts if f"-{DEVICE_ID}@" in a), accounts[0] if accounts else None),
+            (a for a in names if a == prefer_account),
+            next((a for a in names if f"-{DEVICE_ID}@" in a), names[0] if names else None),
         )
         if account is None:
             account = await client.create_sip_account(gateway_id, client.email, DEVICE_ID)
+            # The cloud generates the digest password: list the accounts again to get it
+            accounts = await client.sip_accounts(plant_id, gateway_id)
         key_pem, csr_pem = await hass.async_add_executor_job(generate_key_and_csr, account)
         cert_pem, ca_pem = await client.sign_certificate(account, csr_pem)
         open_password = gateway["PswOpen"]
@@ -58,6 +62,7 @@ async def async_fetch_credentials(
         CONF_HOST: gateway.get("IpAddress") or "",
         CONF_OPEN_PASSWORD: open_password,
         CONF_SIP_ACCOUNT: account,
+        CONF_SIP_PASSWORD: accounts.get(account, ""),
         CONF_CERT: cert_pem,
         CONF_KEY: key_pem,
         CONF_CA: ca_pem,
