@@ -114,6 +114,7 @@ class EarlyVideo:
         self._rtp = _Rtp(self.video.on_packet)
         self._audio_listeners: list[Callable[[bytes], None]] = []
         self._audio = _Rtp(self._on_audio)
+        self._audio.debug_name = "Door station audio"
         self._transports: list[asyncio.BaseTransport] = []
         self._task: asyncio.Task | None = None
         self._offer = ""
@@ -242,6 +243,7 @@ class EarlyVideo:
         self.video.clear()
         self._audio_listeners.clear()
         _LOGGER.debug(
-            "Cloud call media ended: video %d/%d packets decrypted (%d SRTP failures), audio %d/%d",
+            "Cloud call media ended: video %d/%d packets decrypted (%d SRTP failures), audio %d/%d (%d SRTP failures)",
             self._rtp.packets, self._rtp.received, self._rtp.auth_failures, self._audio.packets, self._audio.received,
+            self._audio.auth_failures,
         )

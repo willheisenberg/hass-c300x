@@ -10,8 +10,9 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import DoorEntryConfigEntry
-from .const import CONF_LOCKS, CONF_STAIR_LIGHT, DEFAULT_LOCKS, DOMAIN
+from .const import CONF_LOCKS, CONF_RING_LOCKS, CONF_STAIR_LIGHT, DEFAULT_LOCKS, DOMAIN
 from .entity import DoorEntryEntity
+from .openwebnet import parse_addresses
 from .sip import SipBusy, SipError
 
 PARALLEL_UPDATES = 1
@@ -20,10 +21,12 @@ PARALLEL_UPDATES = 1
 async def async_setup_entry(
     hass: HomeAssistant, entry: DoorEntryConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
-    locks = [w.strip() for w in entry.options.get(CONF_LOCKS, DEFAULT_LOCKS).split(",") if w.strip()]
+    locks = parse_addresses(entry.options.get(CONF_LOCKS, DEFAULT_LOCKS))
+    ring_locks = parse_addresses(entry.options.get(CONF_RING_LOCKS, ""))
     entities: list[ButtonEntity] = [
         OpenDoorButton(entry, where, first=i == 0) for i, where in enumerate(locks)
     ]
+    entities += [RingLockButton(entry, where) for where in ring_locks if where not in locks]
     if stair_light := entry.options.get(CONF_STAIR_LIGHT):
         entities.append(StairLightButton(entry, stair_light))
     entities.append(RefreshImageButton(entry))
@@ -51,6 +54,24 @@ class OpenDoorButton(DoorEntryEntity, ButtonEntity):
             await self.gateway.open_door(self._where)
         except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
             raise _command_error(err) from err
+
+
+class RingLockButton(OpenDoorButton):
+    """Lock of a door station that only opens while that station rings or talks (gate pedestrian door).
+
+    Unavailable otherwise: the gateway would accept the command, but nothing opens.
+    """
+
+    def __init__(self, entry: DoorEntryConfigEntry, where: str) -> None:
+        super().__init__(entry, where, first=False)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self.gateway.add_call_listener(self.async_write_ha_state))
+
+    @property
+    def available(self) -> bool:
+        return self.gateway.active_station == self._where
 
 
 class StairLightButton(DoorEntryEntity, ButtonEntity):

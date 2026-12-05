@@ -30,6 +30,7 @@ from .const import (
     CONF_PLANT_ID,
     CONF_RECORD_CALLS,
     CONF_REMEMBER,
+    CONF_RING_LOCKS,
     CONF_SIP_ACCOUNT,
     CONF_STAIR_LIGHT,
     CONF_TALK_GAIN,
@@ -207,7 +208,8 @@ class DoorEntryOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         if user_input is not None:
             stations = _addresses(user_input[CONF_DEVADDR])
-            values = [*stations, *_addresses(user_input.get(CONF_LOCKS, ""))]
+            values = [*stations, *_addresses(user_input.get(CONF_LOCKS, "")),
+                      *_addresses(user_input.get(CONF_RING_LOCKS, ""))]
             if user_input.get(CONF_STAIR_LIGHT):
                 values.append(user_input[CONF_STAIR_LIGHT])
             try:
@@ -222,12 +224,14 @@ class DoorEntryOptionsFlow(OptionsFlow):
                 user_input[CONF_NAMES] = ", ".join(f"{a}={n}" for a, n in names.items())
                 user_input[CONF_LOCKS] = ", ".join(_addresses(user_input.get(CONF_LOCKS, "")))
                 user_input[CONF_DEVADDR] = ", ".join(stations)
+                user_input[CONF_RING_LOCKS] = ", ".join(_addresses(user_input.get(CONF_RING_LOCKS, "")))
                 user_input[CONF_TALK_GAIN] = int(user_input[CONF_TALK_GAIN])
                 return self.async_create_entry(data=user_input)
         options = self.config_entry.options
         schema = vol.Schema({
             vol.Required(CONF_DEVADDR, default=options.get(CONF_DEVADDR, DEFAULT_DEVADDR)): str,
             vol.Optional(CONF_LOCKS, default=options.get(CONF_LOCKS, DEFAULT_LOCKS)): str,
+            vol.Optional(CONF_RING_LOCKS, description={"suggested_value": options.get(CONF_RING_LOCKS)}): str,
             vol.Optional(CONF_STAIR_LIGHT, description={"suggested_value": options.get(CONF_STAIR_LIGHT)}): str,
             vol.Optional(
                 CONF_NAMES, description={"suggested_value": options.get(CONF_NAMES)}

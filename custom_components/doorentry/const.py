@@ -21,6 +21,8 @@ CONF_CA: Final = "ca_chain"
 # Options
 CONF_DEVADDR: Final = "devaddr"
 CONF_LOCKS: Final = "locks"
+# locks that only open while their door station rings or talks (pedestrian door of a gate station)
+CONF_RING_LOCKS: Final = "ring_locks"
 CONF_STAIR_LIGHT: Final = "stair_light"
 CONF_TALK_GAIN: Final = "talk_gain"
 # "21=Front door, 230=Gate 1": names by bus address (door station of a ring, lock of an opening)

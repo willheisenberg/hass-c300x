@@ -249,15 +249,22 @@ class DoorGateway:
         self._ring_started = now
         if event.address is not None:
             self._ring_station = event.address
-            if self._early:
-                self._notify()  # the video moves to the camera of that station
         self._dispatch(event)
+        self._notify()  # the video moves to the camera of that station, ring-only locks open up
 
     def _ring_end(self, event: DoorEvent) -> None:
         if self._ring_started is None:
             return
         self._ring_started = None
         self._dispatch(event)
+        self._notify()
+
+    @property
+    def active_station(self) -> str | None:
+        """Door station that rings now, or whose doorbell call we answered (once the bus named it)."""
+        if self._ring_started is not None or self._answered:
+            return self._ring_station
+        return None
 
     # -- video while ringing -----------------------------------------------------------------------
 

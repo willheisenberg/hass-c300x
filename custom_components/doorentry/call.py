@@ -78,12 +78,16 @@ class _Rtp(asyncio.DatagramProtocol):
         self.packets = 0
         self.received = 0
         self.auth_failures = 0
+        self.debug_name: str | None = None  # log the first datagrams (field diagnostics)
 
     def connection_made(self, transport) -> None:
         self.transport = transport
 
     def datagram_received(self, data: bytes, addr) -> None:
         self.received += 1
+        if self.debug_name and self.received <= 8:
+            _LOGGER.debug("%s datagram %d from %s: %d bytes, first bytes %s", self.debug_name, self.received,
+                          addr, len(data), data[:4].hex())
         if len(data) < 12 or data[0] >> 6 != 2:
             return  # STUN or garbage
         if self.srtp is None or self.on_packet is None:

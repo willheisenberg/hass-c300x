@@ -655,3 +655,34 @@ async def test_ring_video_goes_to_the_ringing_station(hass: HomeAssistant, certi
         await hass.async_block_till_done()
         assert gateway.images == {"212": b"visitor"}
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_ring_lock_only_while_its_station_rings(hass: HomeAssistant, certificate, mock_gateway) -> None:
+    """The pedestrian door of a gate opens only after a ring there: its button is greyed out otherwise."""
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"locks": "230", "ring_locks": "21, 22"})
+    await _setup(hass, entry)
+    gateway = entry.runtime_data
+    gateway.monitor._set_connected(True)
+    door1, door2 = _entity(hass, "button", "lock_21"), _entity(hass, "button", "lock_22")
+    gate1 = _entity(hass, "button", "lock_230")
+    await hass.async_block_till_done()
+    assert hass.states.get(door1).state == STATE_UNAVAILABLE
+    assert hass.states.get(door2).state == STATE_UNAVAILABLE
+    assert hass.states.get(gate1).state != STATE_UNAVAILABLE  # the whole gate opens any time
+
+    for listener in list(gateway.monitor._listeners):
+        listener(DoorEvent("ring", "21", "*8*1#1#4#21*137##"))
+        listener(DoorEvent("ring_station", "21", "*8*9#1#4*21##"))
+    await hass.async_block_till_done()
+    assert hass.states.get(door1).state != STATE_UNAVAILABLE
+    assert hass.states.get(door2).state == STATE_UNAVAILABLE
+    with patch.object(gateway, "open_door", AsyncMock()) as open_door:
+        await hass.services.async_call("button", "press", {"entity_id": door1}, blocking=True)
+    open_door.assert_awaited_once_with("21")
+
+    for listener in list(gateway.monitor._listeners):
+        listener(DoorEvent("ring_end", None, "*8*3#1#4*4137##"))
+    await hass.async_block_till_done()
+    assert hass.states.get(door1).state == STATE_UNAVAILABLE
+    assert await hass.config_entries.async_unload(entry.entry_id)
