@@ -166,9 +166,6 @@
     "no_video": {
       "message": "Aucune image reçue de la platine."
     },
-    "no_speex": {
-      "message": "libspeex n'est pas installé sur ce système, le haut-parleur ne peut pas fonctionner."
-    },
     "renewal_failed": {
       "message": "Le certificat SIP a expiré et le cloud BTicino est injoignable pour le renouveler ; nouvel essai plus tard."
     },

@@ -166,9 +166,6 @@
     "no_video": {
       "message": "No image received from the door station."
     },
-    "no_speex": {
-      "message": "libspeex is not installed on this system, the speaker cannot work."
-    },
     "renewal_failed": {
       "message": "The SIP certificate has expired and the BTicino cloud cannot be reached to renew it; retrying later."
     },

@@ -11,6 +11,7 @@ import hashlib
 import logging
 import re
 import socket
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,6 +25,11 @@ CMD_SESSION = "*99*0##"
 MON_SESSION = "*99*1##"
 HMAC_SHA256 = "*98*2##"
 RECONNECT_DELAY = 30
+# The gateway sends a status frame (*#130**...) every 10 min: a monitor that hears nothing for
+# SILENCE_TIMEOUT is stale (half-open TCP after a network change or a sleep) and reconnects.
+SILENCE_TIMEOUT = 900.0
+# Frames heard within this window prove the bus connection works (it can confirm a cloud ring)
+ALIVE_WINDOW = 660.0
 
 M32 = 0xFFFFFFFF
 
@@ -239,6 +245,7 @@ class OpenWebNetMonitor:
         self.host = host
         self.password = password
         self.connected = False
+        self.last_frame: float | None = None  # time.monotonic() of the last frame
         self._listeners: list[Callable[[DoorEvent], None]] = []
         self._state_listeners: list[Callable[[], None]] = []
         self._task: asyncio.Task | None = None
@@ -250,6 +257,12 @@ class OpenWebNetMonitor:
     def add_state_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         self._state_listeners.append(listener)
         return lambda: self._state_listeners.remove(listener)
+
+    @property
+    def alive(self) -> bool:
+        """Connected and heard from the bus recently."""
+        return (self.connected and self.last_frame is not None
+                and time.monotonic() - self.last_frame < ALIVE_WINDOW)
 
     def _set_connected(self, connected: bool) -> None:
         if connected != self.connected:
@@ -273,9 +286,14 @@ class OpenWebNetMonitor:
             try:
                 await conn.connect(MON_SESSION)
                 _LOGGER.debug("OpenWebNet monitor connected")
+                self.last_frame = time.monotonic()  # the handshake counts
                 self._set_connected(True)
                 while True:
-                    frame = await conn.recv(timeout=None)
+                    try:
+                        frame = await conn.recv(timeout=SILENCE_TIMEOUT)
+                    except TimeoutError as err:
+                        raise ConnectionError(f"No frame for {SILENCE_TIMEOUT:.0f} s") from err
+                    self.last_frame = time.monotonic()
                     _LOGGER.debug("OWN %s", frame)
                     event = parse_frame(frame)
                     if event:

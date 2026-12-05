@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
@@ -132,7 +133,6 @@ async def test_speaker(hass: HomeAssistant, config_entry, mock_gateway) -> None:
     gateway = config_entry.runtime_data
     speaker = _entity(hass, "media_player", "speaker")
     with (
-        patch("custom_components.doorentry.media_player.load_speex"),
         patch.object(gateway, "talk", AsyncMock(return_value=2.0)) as talk,
     ):
         await hass.services.async_call("media_player", "play_media", {
@@ -215,6 +215,7 @@ async def test_cloud_ring_waits_for_bus_address(
 
 
 async def test_cloud_ring_fires_without_bus_frame(hass: HomeAssistant, config_entry, mock_gateway, monkeypatch) -> None:
+    """Connected but nothing heard yet (or stale): the bus cannot confirm, the cloud ring counts."""
     monkeypatch.setattr("custom_components.doorentry.gateway.RING_MERGE", 0.05)
     await _setup(hass, config_entry)
     gateway = config_entry.runtime_data
@@ -498,7 +499,7 @@ async def test_answered_call_is_recorded_when_enabled(
     _FakeEarly.instances.clear()
     written: list[tuple[str, list[bytes], int]] = []
 
-    def fake_write(path: str, packets: list[bytes], pt: int) -> float:
+    def fake_write(path: str, packets: list[bytes], pt: int, gain_db: float = 0) -> float:
         written.append((path, list(packets), pt))
         return 1.0
 
@@ -524,6 +525,10 @@ async def test_answered_call_is_recorded_when_enabled(
         _FakeEarly.instances[0].audio_listener(b"rtp-2")
         gateway.cloud._on_ring_end("ring-1", "bye")
         await hass.async_block_till_done()
+        for _ in range(100):  # saved in a worker thread, from a task HA does not track
+            if written and gateway.last_recording:
+                break
+            await asyncio.sleep(0.01)
         assert len(written) == 1
         path, packets, pt = written[0]
         assert path.startswith(str(tmp_path / "rec" / "door_call_")) and path.endswith(".wav")
@@ -686,3 +691,38 @@ async def test_ring_lock_only_while_its_station_rings(hass: HomeAssistant, certi
     await hass.async_block_till_done()
     assert hass.states.get(door1).state == STATE_UNAVAILABLE
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_unconfirmed_cloud_ring_is_ignored(hass: HomeAssistant, config_entry, mock_gateway, monkeypatch) -> None:
+    """The bus works but saw no ring: the INVITE alone (spoofable From) fires nothing and cannot be answered."""
+    monkeypatch.setattr("custom_components.doorentry.gateway.RING_MERGE", 0.05)
+    await _setup(hass, config_entry)
+    gateway = config_entry.runtime_data
+    gateway.monitor._set_connected(True)
+    gateway.monitor.last_frame = time.monotonic()
+    assert gateway.monitor.alive
+    fired: list[DoorEvent] = []
+    gateway.add_listener(fired.append)
+    call = RingCall("ring-1", "sip:MHT@x", SipMessage("INVITE x SIP/2.0"), "t")
+    gateway.cloud.ringing["ring-1"] = call
+    gateway.cloud._on_ring(call)
+    await asyncio.sleep(0.1)
+    assert fired == []
+    with pytest.raises(SipError, match="not confirmed"):
+        await gateway.answer()
+
+    gateway.monitor.last_frame = time.monotonic() - 3600  # silent for an hour: not trusted
+    assert not gateway.monitor.alive
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_message_after_the_answered_call_is_refused(hass: HomeAssistant, config_entry, mock_gateway) -> None:
+    """The visitor hung up: a late TTS must not ring up the main door station instead."""
+    await _setup(hass, config_entry)
+    gateway = config_entry.runtime_data
+    gateway._answered = "ring-1"
+    gateway._on_cloud_ring_end("ring-1", "bye")
+    with patch.object(gateway, "session") as session, pytest.raises(SipError, match="over"):
+        await gateway.talk("tts.mp3", lambda: None)
+    session.assert_not_called()
+    assert await hass.config_entries.async_unload(config_entry.entry_id)

@@ -1,4 +1,4 @@
-"""Speex round trip and the WAV recording of the visitor audio (needs libspeex)."""
+"""Speex round trip and the WAV recording of the visitor audio (speex-codec package)."""
 from __future__ import annotations
 
 import math
@@ -7,12 +7,7 @@ import wave
 
 import pytest
 
-from custom_components.doorentry.speex import SpeexDecoder, SpeexEncoder, _load, rtp_payload, write_wav
-
-try:
-    _load()
-except OSError:
-    pytest.skip("libspeex not installed", allow_module_level=True)
+from custom_components.doorentry.speex import SpeexDecoder, SpeexEncoder, rtp_payload, write_wav
 
 
 def _tone(frames: int) -> list[bytes]:
@@ -54,3 +49,21 @@ def test_write_wav_fills_gaps_and_skips_other_payload_types(tmp_path) -> None:
     assert write_wav(str(path), packets, 96) == pytest.approx(0.2)
     with wave.open(str(path)) as wav:
         assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getnframes()) == (1, 2, 8000, 1600)
+
+
+def test_write_wav_gain_amplifies_and_clips(tmp_path) -> None:
+    enc = SpeexEncoder()
+    frames = [enc.encode(f) for f in _tone(10)]
+    enc.close()
+    packets = [_rtp(i, p) for i, p in enumerate(frames)]
+    plain, loud = tmp_path / "plain.wav", tmp_path / "loud.wav"
+    write_wav(str(plain), packets, 96)
+    write_wav(str(loud), packets, 96, gain_db=24)
+
+    def peak(path) -> int:
+        with wave.open(str(path)) as wav:
+            data = wav.readframes(wav.getnframes())
+        return max(abs(s) for s in struct.unpack(f"<{len(data) // 2}h", data))
+
+    assert peak(plain) < 12000
+    assert peak(loud) == 32767 or peak(loud) == 32768  # clipped, not wrapped around

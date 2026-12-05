@@ -25,7 +25,6 @@ from .const import CONF_TALK_GAIN, DEFAULT_TALK_GAIN, DOMAIN
 from .entity import DoorEntryEntity
 from .sip import SipBusy, SipError
 from .speex import SpeexEncoder
-from .speex import _load as load_speex
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,11 +67,6 @@ class DoorSpeaker(DoorEntryEntity, MediaPlayerEntity):
             media = await media_source.async_resolve_media(self.hass, media_id, self.entity_id)
             media_id = media.url
         url = async_process_play_media_url(self.hass, media_id)
-        try:
-            await self.hass.async_add_executor_job(load_speex)
-        except OSError as err:
-            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="no_speex") from err
-
         await self._cancel()
         self._task = task = asyncio.create_task(self.gateway.talk(url, SpeexEncoder, self._gain))
         self._attr_state = MediaPlayerState.PLAYING

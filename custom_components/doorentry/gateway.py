@@ -38,6 +38,11 @@ MAX_CALL_DURATION = 180.0
 RING_MERGE = 1.0
 # An indoor unit frame *8*19*4<unit>## waits this long for the lock frame that follows it (~150 ms live)
 DOOR_MERGE = 1.0
+# After the answered doorbell call ends, a message meant for it is refused this long instead of
+# calling the main door station (the visitor is not there)
+ANSWERED_GRACE = 15.0
+# The door station microphone comes in very quietly (RMS ~1% of full scale): amplify recordings
+RECORD_GAIN_DB = 24.0
 # The bus ring frame waits this long for the frame naming the door station (*8*9#1#4*<station>##)
 STATION_WAIT = 1.0
 # 4<unit> = an indoor unit, 4 alone = the gateway (opened from the app)
@@ -105,6 +110,8 @@ class DoorGateway:
         self._ring_call: RingCall | None = None  # the cloud ring, while it rings
         self._answered: str | None = None  # call id of the ring we answered
         self._answered_watchdog: asyncio.Task | None = None
+        self._answered_ended: float | None = None  # loop time the answered call ended
+        self._unconfirmed: str | None = None  # cloud ring the bus did not confirm (ignored)
         # Visitor audio of the answered call, saved as WAV in record_dir when the call ends (opt-in)
         self.record_dir = record_dir
         self._recording: tuple[str, list[bytes], int, str] | None = None  # call id, RTP packets, pt, file name
@@ -171,6 +178,7 @@ class DoorGateway:
     def _hold_ring(self, event: DoorEvent) -> None:
         """Wait for the frame naming the door station, fire with the ring frame's address without it."""
         self._cancel_pending_ring()
+        self._unconfirmed = None  # a late cloud INVITE check must not block a real ring
         if self._held_ring:
             return
         handle = asyncio.get_running_loop().call_later(STATION_WAIT, self._flush_held_ring)
@@ -217,6 +225,14 @@ class DoorGateway:
     async def _ring_after(self, event: DoorEvent, delay: float) -> None:
         await asyncio.sleep(delay)
         self._pending_ring = None
+        call = self._ring_call
+        if self.monitor.alive and call is not None and self._ring_started is None:
+            # The bus is up but saw no ring: the INVITE alone is not trusted (its From is not
+            # authenticated), no doorbell event, no answer, no video
+            _LOGGER.warning("Cloud ring from %s not confirmed by the bus, ignored", call.caller)
+            self._unconfirmed = call.call_id
+            await self._stop_early(call.call_id)
+            return
         self._ring(event)
 
     def _cancel_pending_ring(self) -> None:
@@ -232,6 +248,7 @@ class DoorGateway:
             if self._answered_watchdog and self._answered_watchdog is not asyncio.current_task():
                 self._answered_watchdog.cancel()
             self._answered_watchdog = None
+            self._answered_ended = asyncio.get_running_loop().time()
             _LOGGER.debug("Answered door call ended (%s)", reason)
         task = asyncio.create_task(self._stop_early(call_id))
         self._tasks.add(task)
@@ -340,6 +357,8 @@ class DoorGateway:
         call = self._ring_call
         if self.cloud is None or call is None or call.call_id not in self.cloud.ringing:
             raise SipError("Nothing is ringing")
+        if call.call_id == self._unconfirmed:
+            raise SipError("Ring not confirmed by the door entry bus")
         if self._early_task and not self._early_task.done():
             await asyncio.gather(self._early_task, return_exceptions=True)
         if self._early is None or self._early[0] != call.call_id:
@@ -370,7 +389,7 @@ class DoorGateway:
 
         def write() -> float:
             path.parent.mkdir(parents=True, exist_ok=True)
-            return write_wav(str(path), packets, audio_pt)
+            return write_wav(str(path), packets, audio_pt, gain_db=RECORD_GAIN_DB)
 
         try:
             seconds = await asyncio.to_thread(write)
@@ -599,6 +618,9 @@ class DoorGateway:
 
         In the answered doorbell call if there is one, else in our own call to the door station.
         """
+        ended = self._answered_ended
+        if not self._answered and ended is not None and asyncio.get_running_loop().time() - ended < ANSWERED_GRACE:
+            raise SipError("The door call is over")
         if self._answered and self._early:
             encoder = encoder_factory()
             try:

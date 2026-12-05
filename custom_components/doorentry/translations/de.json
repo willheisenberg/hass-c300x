@@ -1,0 +1,192 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Door-Entry-Konto",
+        "description": "Melde dich mit dem Konto der BTicino-App „Door Entry“ an. Die Cloud wird nur einmal gebraucht, um das Gateway-Passwort und ein SIP-Zertifikat zu holen; danach läuft alles lokal.",
+        "data": {
+          "email": "E-Mail",
+          "password": "Passwort",
+          "remember_password": "Passwort merken"
+        },
+        "data_description": {
+          "remember_password": "Wird in Home Assistant gespeichert, um das Zertifikat (etwa 2 Jahre gültig) und das Gateway-Passwort automatisch zu erneuern. Sonst wirst du vor Ablauf erneut zur Anmeldung aufgefordert."
+        }
+      },
+      "plant": {
+        "title": "Anlage",
+        "data": {
+          "plant_id": "Anlage"
+        }
+      },
+      "host": {
+        "title": "Gateway-Adresse",
+        "description": "Lokale IP-Adresse der Classe 300X (Gateway {gateway_id}). Gib ihr eine feste DHCP-Adresse.",
+        "data": {
+          "host": "Host"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Erneut anmelden",
+        "description": "Passwort des Door-Entry-Kontos {email}. Es wird ein neues Zertifikat angefordert.",
+        "data": {
+          "password": "Passwort",
+          "remember_password": "Passwort merken"
+        },
+        "data_description": {
+          "remember_password": "Wird in Home Assistant gespeichert, um das Zertifikat (etwa 2 Jahre gültig) und das Gateway-Passwort automatisch zu erneuern. Sonst wirst du vor Ablauf erneut zur Anmeldung aufgefordert."
+        }
+      },
+      "reconfigure": {
+        "title": "Gateway-Adresse",
+        "data": {
+          "host": "Host"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Falsche E-Mail oder falsches Passwort.",
+      "cannot_connect": "Die BTicino-Cloud ist nicht erreichbar.",
+      "no_plant": "In diesem Konto gibt es keine Anlage.",
+      "invalid_open_password": "Das Gateway hat das OpenWebNet-Passwort abgelehnt.",
+      "cannot_connect_local": "Das Gateway ist auf Port 20000 nicht erreichbar.",
+      "cannot_connect_sip": "Das Gateway hat die SIP-Verbindung abgelehnt (Port 5061)."
+    },
+    "abort": {
+      "already_configured": "Dieses Gateway ist bereits eingerichtet.",
+      "cloud_error": "Die BTicino-Cloud hat die Zugangsdaten des Gateways nicht geliefert.",
+      "reauth_successful": "Zugangsdaten aktualisiert.",
+      "reconfigure_successful": "Adresse aktualisiert."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "devaddr": "Türstationen",
+          "locks": "Türöffner-Adressen",
+          "stair_light": "Adresse Treppenlicht",
+          "talk_gain": "Lautstärke Lautsprecher",
+          "names": "Namen",
+          "record_calls": "Angenommene Gespräche aufnehmen",
+          "ring_locks": "Türöffner nur nach Klingeln"
+        },
+        "data_description": {
+          "devaddr": "Adressen der Türstationen mit Kamera, durch Kommas getrennt (je eine Kamera-Entität), die Hauptstation zuerst: Sie wird für den Lautsprecher und die Schaltfläche „Bild aktualisieren“ verwendet. 20 bei nur einer Türstation; beim Klingeln steht die Adresse der Station im Klingel-Ereignis.",
+          "locks": "Durch Kommas getrennt; ein Knopf pro Türöffner (20 = Türöffner der Hauptstation).",
+          "stair_light": "Leer lassen, wenn es keins gibt.",
+          "talk_gain": "Verstärkung der Durchsagen über den Lautsprecher der Türstation.",
+          "names": "Optional, zum Beispiel 21=Haustür, 230=Tor 1. Die Zahl ist die Bus-Adresse, die bei Klingel- und Tür-Ereignissen im Attribut address steht (klingelnde Station bzw. geöffneter Türöffner); der Name erscheint im Attribut name.",
+          "record_calls": "Speichert, was der Besucher in einem aus Home Assistant angenommenen Gespräch sagt, als WAV-Datei im Ordner doorentry_recordings der Konfiguration. Standardmäßig aus: Für Aufnahmen kann die Zustimmung der Personen nötig sein.",
+          "ring_locks": "Optional, durch Kommas getrennt: Türöffner einer Türstation, die sich nur öffnen, solange dort geklingelt wird oder das Gespräch läuft, zum Beispiel die Tür im Tor (gleiche Adresse wie die Station). Ihre Knöpfe sind sonst ausgegraut."
+        }
+      }
+    },
+    "error": {
+      "invalid_address": "Adressen sind Zahlen, zum Beispiel 20 oder 21.",
+      "invalid_names": "Schreibe die Namen als Adresse=Name, durch Kommas getrennt, zum Beispiel 21=Haustür, 230=Tor 1."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "ringing": {
+        "name": "Klingelt"
+      },
+      "call": {
+        "name": "Gespräch läuft"
+      },
+      "cloud": {
+        "name": "Cloud-Verbindung"
+      }
+    },
+    "button": {
+      "open_door": {
+        "name": "Tür öffnen"
+      },
+      "open_lock": {
+        "name": "Türöffner {where}"
+      },
+      "stair_light": {
+        "name": "Treppenlicht"
+      },
+      "refresh_image": {
+        "name": "Bild aktualisieren"
+      },
+      "answer": {
+        "name": "Abnehmen"
+      },
+      "hang_up": {
+        "name": "Auflegen"
+      }
+    },
+    "event": {
+      "doorbell": {
+        "name": "Klingel",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "ring": "Klingeln"
+            }
+          }
+        }
+      },
+      "door": {
+        "name": "Tür",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "opened": "Geöffnet"
+            }
+          }
+        }
+      }
+    },
+    "media_player": {
+      "speaker": {
+        "name": "Lautsprecher"
+      }
+    }
+  },
+  "exceptions": {
+    "certificate_expired": {
+      "message": "Das SIP-Zertifikat ist abgelaufen, bitte erneut anmelden."
+    },
+    "invalid_open_password": {
+      "message": "Das Gateway hat das OpenWebNet-Passwort abgelehnt."
+    },
+    "cannot_connect": {
+      "message": "Das Gateway unter {host} ist nicht erreichbar."
+    },
+    "command_failed": {
+      "message": "Das Gateway hat den Befehl nicht angenommen: {error}"
+    },
+    "busy": {
+      "message": "Die Türstation ist belegt (es klingelt gerade oder sie wird schon benutzt)."
+    },
+    "no_video": {
+      "message": "Von der Türstation kam kein Bild."
+    },
+    "renewal_failed": {
+      "message": "Das SIP-Zertifikat ist abgelaufen und die BTicino-Cloud ist zum Erneuern nicht erreichbar; neuer Versuch später."
+    },
+    "sip_password_missing": {
+      "message": "Bitte erneut anmelden: Das SIP-Passwort für die BTicino-Cloud fehlt."
+    },
+    "not_ringing": {
+      "message": "Abnehmen nicht möglich: {error}"
+    }
+  },
+  "issues": {
+    "certificate_expiring": {
+      "title": "{title}: SIP-Zertifikat läuft am {date} ab",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "SIP-Zertifikat erneuern",
+            "description": "Das Zertifikat, mit dem Home Assistant mit dem Gateway spricht, läuft am {date} ab. Danach funktionieren Tür, Kamera und Lautsprecher nicht mehr.\n\nBestätige, um dich erneut bei deinem Door-Entry-Konto anzumelden: Es wird ein neues Zertifikat angefordert. Hake „Passwort merken“ an, damit es beim nächsten Mal automatisch erneuert wird."
+          }
+        }
+      }
+    }
+  }
+}
