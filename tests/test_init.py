@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
+import re
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pytest
@@ -16,7 +19,7 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.doorentry.cloud import RingCall
-from custom_components.doorentry.const import CONF_NAMES, DOMAIN
+from custom_components.doorentry.const import CONF_NAMES, CONF_SIP_HA1, CONF_SIP_PASSWORD, DOMAIN
 from custom_components.doorentry.openwebnet import AuthError, DoorEvent, parse_frame
 from custom_components.doorentry.sip import SipBusy, SipError, SipMessage, SipNotFound
 
@@ -83,10 +86,22 @@ async def test_setup_and_ring(hass: HomeAssistant, config_entry, mock_gateway) -
     assert config_entry.state is ConfigEntryState.NOT_LOADED
 
 
-async def test_gateway_unreachable(hass: HomeAssistant, config_entry, mock_gateway) -> None:
+async def test_gateway_unreachable_starts_through_the_cloud(hass: HomeAssistant, config_entry, mock_gateway) -> None:
+    """The gateway is often off the Wi-Fi for a while: start anyway, the cloud stands in."""
     mock_gateway.side_effect = OSError("unreachable")
-    await _setup(hass, config_entry)
-    assert config_entry.state is ConfigEntryState.SETUP_RETRY
+    with patch("custom_components.doorentry.gateway.DoorGateway.test_sip", AsyncMock()) as test_sip:
+        await _setup(hass, config_entry)
+        test_sip.assert_not_called()
+    assert config_entry.state is ConfigEntryState.LOADED
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_gateway_unreachable_without_cloud_sip(hass: HomeAssistant, certificate, mock_gateway) -> None:
+    data = {k: v for k, v in entry_data(*certificate).items() if k not in (CONF_SIP_PASSWORD, CONF_SIP_HA1)}
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=data)
+    mock_gateway.side_effect = OSError("unreachable")
+    await _setup(hass, entry)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
 
 
 async def test_wrong_open_password(hass: HomeAssistant, config_entry, mock_gateway) -> None:
@@ -442,20 +457,27 @@ async def test_answer_talk_and_hang_up(hass: HomeAssistant, config_entry, mock_g
         answer_button = _entity(hass, "button", "answer")
         hang_up_button = _entity(hass, "button", "hang_up")
 
-        with pytest.raises(HomeAssistantError):  # nothing rings
-            await hass.services.async_call("button", "press", {"entity_id": answer_button}, blocking=True)
+        # nothing rings: answer and hang up are greyed out
+        assert hass.states.get(answer_button).state == STATE_UNAVAILABLE
+        assert hass.states.get(hang_up_button).state == STATE_UNAVAILABLE
+        with pytest.raises(SipError):
+            await gateway.answer()
 
         gateway.cloud.ringing["ring-1"] = call = RingCall(
             "ring-1", "sip:MHT@x", SipMessage("INVITE x SIP/2.0\r\n\r\nv=0 offer"), "t")
         gateway.cloud._on_ring(call)
         await hass.async_block_till_done()
         assert hass.states.get(ringing).state == STATE_ON
+        assert hass.states.get(answer_button).state != STATE_UNAVAILABLE
+        assert hass.states.get(hang_up_button).state != STATE_UNAVAILABLE
 
         await hass.services.async_call("button", "press", {"entity_id": answer_button}, blocking=True)
         answer.assert_awaited_once_with("ring-1", "v=0\r\nsendrecv\r\n")
         await hass.async_block_till_done()
         assert hass.states.get(ringing).state == STATE_OFF
         assert hass.states.get(call_sensor).state == STATE_ON
+        assert hass.states.get(answer_button).state == STATE_UNAVAILABLE  # already answered
+        assert hass.states.get(hang_up_button).state != STATE_UNAVAILABLE
         assert gateway.early_video  # the video keeps coming
 
         assert await gateway.talk("tts.mp3", lambda: type("E", (), {"encode": lambda _s, p: b"spx:" + p,
@@ -467,6 +489,7 @@ async def test_answer_talk_and_hang_up(hass: HomeAssistant, config_entry, mock_g
         gateway.cloud._on_ring_end("ring-1", "hangup")  # what CloudSip.hangup reports
         await hass.async_block_till_done()
         assert hass.states.get(call_sensor).state == STATE_OFF
+        assert hass.states.get(hang_up_button).state == STATE_UNAVAILABLE
         assert _FakeEarly.instances[0].stopped
         assert await hass.config_entries.async_unload(config_entry.entry_id)
 
@@ -544,30 +567,127 @@ def test_ring_station_frame_only_for_rings() -> None:
     assert parse_frame("*8*1#5#4#21*137##") is None
 
 
+class _FakeConn:
+    """SIP connection that records the MESSAGEs (404 for the users in ``unknown``)."""
+
+    def __init__(self, user: str, sent: list, unknown: tuple[str, ...] = ()) -> None:
+        self.user, self.sent, self.unknown = user, sent, unknown
+        self.closed = False
+
+    async def message(self, body: str) -> None:
+        if self.user in self.unknown:
+            raise SipNotFound("MESSAGE refused: SIP/2.0 404 Not Found")
+        self.sent.append((self.user, body))
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 async def test_gateway_user_switches_on_404(hass: HomeAssistant, config_entry, mock_gateway) -> None:
     """Firmware 3.2.5 knows the gateway as sip:MHT@, not sip:c300x@ (404): try the other one."""
     await _setup(hass, config_entry)
     gateway = config_entry.runtime_data
+    gateway.monitor.connected = True  # the gateway is reachable
     assert gateway.target_user == "c300x"
     tried: list[str] = []
+    sent: list[tuple[str, str]] = []
 
-    async def fake_send(host, gw, account, ctx, frames, user):
+    async def fake_open(host, gw, account, ctx, user, timeout):
         tried.append(user)
-        if user == "c300x":
-            raise SipNotFound("MESSAGE refused: SIP/2.0 404 Not Found")
+        return _FakeConn(user, sent, unknown=("c300x",))
 
-    with patch("custom_components.doorentry.gateway.send_frames", fake_send):
+    with patch("custom_components.doorentry.gateway.open_connection", fake_open):
         await gateway.stair_light("37")
         assert tried == ["c300x", "MHT"]
+        assert sent == [("MHT", "*8*21*37##"), ("MHT", "*8*22*37##")]
         assert gateway.target_user == "MHT"
         await gateway.stair_light("37")
         assert tried == ["c300x", "MHT", "MHT"]  # remembered
 
-    async def always_404(*args):
-        raise SipNotFound("404")
+    async def always_404(host, gw, account, ctx, user, timeout):
+        return _FakeConn(user, sent, unknown=("c300x", "MHT"))
 
-    with patch("custom_components.doorentry.gateway.send_frames", always_404), pytest.raises(SipError):
+    with patch("custom_components.doorentry.gateway.open_connection", always_404), pytest.raises(SipError):
         await gateway.stair_light("37")
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_unreachable_gateway_goes_through_the_cloud(hass: HomeAssistant, config_entry, mock_gateway) -> None:
+    """The gateway is off the Wi-Fi or the network in between is down: open and call through the cloud."""
+    await _setup(hass, config_entry)
+    gateway = config_entry.runtime_data
+    sent: list[tuple[str, str]] = []
+    cloud_conns: list[_FakeConn] = []
+
+    async def cloud_open(user: str = "MHT", timeout: float = 10) -> _FakeConn:
+        cloud_conns.append(_FakeConn(user, sent, unknown=("c300x",)))
+        return cloud_conns[-1]
+
+    # the bus connection is still up: the gateway is tried first, once
+    gateway.monitor.connected = True
+    local = AsyncMock(side_effect=TimeoutError())
+    with (
+        patch("custom_components.doorentry.gateway.open_connection", local),
+        patch.object(gateway.cloud, "open_connection", cloud_open),
+    ):
+        await gateway.open_door("20")
+        assert sent == [("MHT", "*8*19*20##"), ("MHT", "*8*20*20##")]
+        assert local.await_count == 1  # not tried again for the second user
+        assert all(c.closed for c in cloud_conns)
+
+        # the bus connection is down: straight to the cloud, no waiting for the gateway
+        gateway.monitor.connected = False
+        local.reset_mock()
+        _FakeCall.started.clear()
+        with (
+            patch("custom_components.doorentry.gateway.DoorCall", _FakeCall),
+            patch("custom_components.doorentry.gateway.JpegDecoder", _FakeDecoder),
+        ):
+            async with gateway.session("20"):
+                assert gateway.call_station == "20"
+            await gateway.hangup()
+        assert _FakeCall.started == ["20"]
+        local.assert_not_awaited()
+
+    # bus and cloud down: the gateway is still tried, its error is reported
+    with (
+        patch("custom_components.doorentry.gateway.open_connection", AsyncMock(side_effect=OSError("no route"))),
+        patch.object(gateway.cloud, "open_connection", AsyncMock(side_effect=OSError("no internet"))),
+        pytest.raises(OSError, match="no route"),
+    ):
+        await gateway.open_door("20")
+    # bus up, both down: the gateway error too
+    gateway.monitor.connected = True
+    with (
+        patch("custom_components.doorentry.gateway.open_connection", AsyncMock(side_effect=OSError("no route"))),
+        patch.object(gateway.cloud, "open_connection", AsyncMock(side_effect=OSError("no internet"))),
+        pytest.raises(OSError, match="no route"),
+    ):
+        await gateway.open_door("20")
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+async def test_hanging_gateway_is_given_up_quickly(hass: HomeAssistant, config_entry, mock_gateway) -> None:
+    """Connected but no answer to REGISTER: the cloud takes over after LOCAL_TIMEOUT, not 10 s."""
+    await _setup(hass, config_entry)
+    gateway = config_entry.runtime_data
+    gateway.monitor.connected = True
+    sent: list[tuple[str, str]] = []
+
+    async def hanging(*args, **kwargs):
+        await asyncio.sleep(30)
+
+    async def cloud_open(user: str = "MHT", timeout: float = 10) -> _FakeConn:
+        return _FakeConn(user, sent)
+
+    with (
+        patch("custom_components.doorentry.gateway.LOCAL_TIMEOUT", 0.05),
+        patch("custom_components.doorentry.gateway.open_connection", hanging),
+        patch.object(gateway.cloud, "open_connection", cloud_open),
+    ):
+        async with asyncio.timeout(2):
+            await gateway.open_door("20")
+    assert sent == [("c300x", "*8*19*20##"), ("c300x", "*8*20*20##")]
     assert await hass.config_entries.async_unload(config_entry.entry_id)
 
 
@@ -604,6 +724,7 @@ async def test_one_camera_per_station(hass: HomeAssistant, certificate, mock_gat
     ):
         await _setup(hass, entry)
         gateway = entry.runtime_data
+        gateway.monitor.connected = True  # the gateway is reachable
         assert gateway.stations == ["210", "21", "22"]
         main = _entity(hass, "camera", "camera")  # same entity as with a single station
         gate1 = _entity(hass, "camera", "camera_21")
@@ -620,6 +741,7 @@ async def test_one_camera_per_station(hass: HomeAssistant, certificate, mock_gat
         async with gateway.session("21"):
             assert gateway.call_station == "21"
             assert gateway.station_video_active("21") and not gateway.station_video_active("210")
+            assert gateway.can_hang_up and not gateway.can_answer  # our own call can be ended
             with pytest.raises(SipBusy):  # someone watches Tor 1
                 async with gateway.session("22"):
                     pass
@@ -726,3 +848,85 @@ async def test_message_after_the_answered_call_is_refused(hass: HomeAssistant, c
         await gateway.talk("tts.mp3", lambda: None)
     session.assert_not_called()
     assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
+@pytest.mark.enable_socket
+async def test_camera_stream_source_is_the_local_rtsp_server(
+    hass: HomeAssistant, certificate, mock_gateway
+) -> None:
+    """go2rtc gets video and sound from a local RTSP URL with a random path."""
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 21"})
+    await _setup(hass, entry)
+    camera = hass.data["camera"].get_entity(_entity(hass, "camera", "camera_21"))
+    main = hass.data["camera"].get_entity(_entity(hass, "camera", "camera"))
+    source = await camera.stream_source()
+    assert re.fullmatch(r"rtsp://127\.0\.0\.1:\d+/[\w-]{20,}/21", source)
+    assert (await main.stream_source()).rsplit("/", 1) == [source.rsplit("/", 1)[0], "210"]
+
+    host, port = source.split("/")[2].split(":")
+    reader, writer = await asyncio.open_connection(host, int(port))
+    for path in (source.rsplit("/", 1)[0] + "/99", f"rtsp://{host}:{port}/wrong/21"):
+        writer.write(f"DESCRIBE {path} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
+        assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"RTSP/1.0 404")
+        writer.close()
+        reader, writer = await asyncio.open_connection(host, int(port))
+    writer.close()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    with pytest.raises(OSError):
+        await asyncio.open_connection(host, int(port))  # stopped with the entry
+
+
+async def test_images_are_kept_over_restarts(hass: HomeAssistant, certificate, mock_gateway) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 21"})
+    await _setup(hass, entry)
+    entry.runtime_data._set_image("21", b"jpeg-21")
+    entry.runtime_data._set_image("210", b"jpeg-210")
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    gateway = entry.runtime_data
+    assert gateway.images == {"21": b"jpeg-21", "210": b"jpeg-210"}
+    assert gateway.current_image() == b"jpeg-210"  # the main station
+    assert (await async_get_image(hass, _entity(hass, "camera", "camera_21"))).content == b"jpeg-21"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.config_entries.async_remove(entry.entry_id)
+    folder = Path(hass.config.path(".storage", "doorentry_images", entry.entry_id))
+    assert not await hass.async_add_executor_job(folder.exists)
+
+
+async def test_image_refresh_calls_every_station_but_not_while_it_rings(
+    hass: HomeAssistant, certificate, mock_gateway,
+) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 21, 22"})
+    await _setup(hass, entry)
+    gateway = entry.runtime_data
+    called: list[str] = []
+
+    async def snapshot(timeout: float = 15, station: str | None = None) -> bytes:
+        called.append(station)
+        if station == "21":
+            raise TimeoutError  # one station not answering does not stop the others
+        return b"jpeg"
+
+    with patch.object(gateway, "snapshot", snapshot):
+        await gateway.refresh_images()
+        assert called == ["210", "21", "22"]
+        called.clear()
+        gateway._ring_started = 1.0  # it rings
+        await gateway.refresh_images()
+        assert called == []
+        gateway._ring_started = None
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+def test_image_time() -> None:
+    from custom_components.doorentry import image_time
+
+    t = dt.time
+    assert image_time(t(12), t(7), t(22)) and not image_time(t(23), t(7), t(22))
+    assert image_time(t(7), t(7), t(22)) and not image_time(t(22), t(7), t(22))
+    assert image_time(t(23), t(20), t(6)) and image_time(t(5), t(20), t(6)) and not image_time(t(12), t(20), t(6))
+    assert image_time(t(3), t(0), t(0))  # same time: always

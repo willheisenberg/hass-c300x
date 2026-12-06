@@ -6,8 +6,10 @@ import re
 
 import pytest
 
+from custom_components.doorentry.call import DoorCall
 from custom_components.doorentry.cloud import CloudSip, RingCall, authorization_header, parse_challenge
-from custom_components.doorentry.sip import SipMessage
+from custom_components.doorentry.sip import SipError, SipMessage
+from custom_components.doorentry.srtp import new_inline_key
 
 GATEWAY_ID = "1234567"
 DOMAIN = f"{GATEWAY_ID}.bs.iotleg.com"
@@ -326,3 +328,132 @@ async def test_reject_ringing_call(proxy, client) -> None:
     assert ("end", "ring-1", "rejected") in client.events
     assert client.ringing == {}
     assert not await client.answer("ring-1", "v=0\r\n")  # over
+
+
+class FakeGatewayProxy:
+    """Cloud proxy in front of the gateway: 407 for unauthenticated MESSAGE/INVITE, then 200."""
+
+    def __init__(self) -> None:
+        self.requests: list[SipMessage] = []
+        self.relay: asyncio.DatagramTransport | None = None
+        self.relay_packets: list[tuple[bytes, tuple]] = []
+        self.port = 0
+
+    async def start(self) -> None:
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        loop = asyncio.get_running_loop()
+        packets = self.relay_packets
+
+        class Relay(asyncio.DatagramProtocol):
+            def datagram_received(self, data, addr):
+                packets.append((data, addr))
+
+        self.relay, _ = await loop.create_datagram_endpoint(Relay, local_addr=("127.0.0.1", 0))
+        self.relay_port = self.relay.get_extra_info("sockname")[1]
+
+    async def stop(self) -> None:
+        self.relay.close()
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).lstrip(b"\r\n")
+                if not head:
+                    continue
+                length = re.search(rb"Content-Length:\s*(\d+)", head, re.IGNORECASE)
+                body = await reader.readexactly(int(length.group(1))) if length else b""
+                msg = SipMessage.parse((head + body).decode())
+                self.requests.append(msg)
+                writer.write(self._answer(msg).encode())
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+
+    def _answer(self, msg: SipMessage) -> str:
+        if msg.method in ("ACK",):
+            return ""
+        if msg.method in ("MESSAGE", "INVITE"):
+            auth = msg.header("Proxy-Authorization")
+            if not auth:
+                return response(msg, 407, "Proxy Authentication Required",
+                                [f'Proxy-Authenticate: Digest realm="{DOMAIN}", nonce="{NONCE}", qop="auth"'])
+            params = parse_challenge(auth)
+            expected = authorization_header(
+                {"realm": DOMAIN, "nonce": NONCE, "qop": "auth"}, method=msg.method, uri=params["uri"],
+                username=params["username"], password=PASSWORD, cnonce=params["cnonce"], nc=int(params["nc"], 16))
+            if parse_challenge(expected)["response"] != params["response"]:
+                return response(msg, 403, "Forbidden")
+        if msg.method == "INVITE":
+            sdp = (f"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+                   f"m=audio {self.relay_port} RTP/SAVP 98\r\na=rtpmap:98 speex/8000\r\n"
+                   f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{new_inline_key()}\r\n"
+                   f"m=video {self.relay_port} RTP/SAVP 99\r\na=rtpmap:99 H264/90000\r\na=sendonly\r\n"
+                   f"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{new_inline_key()}\r\n")
+            to = f"{msg.header('To')};tag=gw1"
+            lines = ["SIP/2.0 200 Ok", *(f"{n}: {v}" for n in ("Via", "From") for v in msg.all(n)),
+                     f"To: {to}", f"Call-ID: {msg.header('Call-ID')}", f"CSeq: {msg.header('CSeq')}",
+                     f"Contact: <sip:MHT@127.0.0.1:{self.port};transport=tls>", "Content-Type: application/sdp",
+                     f"Content-Length: {len(sdp)}", "", sdp]
+            return "\r\n".join(lines)
+        return response(msg, 200, "Ok")
+
+
+@pytest.fixture
+async def gw_proxy():
+    p = FakeGatewayProxy()
+    await p.start()
+    yield p
+    await p.stop()
+
+
+async def _cloud_conn(gw_proxy, password: str = PASSWORD):
+    cloud = CloudSip(GATEWAY_ID, ACCOUNT, password, None, host="127.0.0.1", port=gw_proxy.port,
+                     on_ring=lambda call: None, on_ring_end=lambda call_id, reason: None)
+    return await cloud.open_connection("MHT")
+
+
+async def test_message_through_the_cloud_authenticates(gw_proxy) -> None:
+    conn = await _cloud_conn(gw_proxy)
+    try:
+        await conn.message("*8*19*20##")
+        await conn.message("*8*20*20##")  # the stored challenge is answered right away
+    finally:
+        await conn.close()
+    methods = [(m.method, bool(m.header("Proxy-Authorization"))) for m in gw_proxy.requests]
+    assert methods == [("MESSAGE", False), ("MESSAGE", True), ("MESSAGE", True)]
+    assert gw_proxy.requests[0].first_line == f"MESSAGE sip:MHT@{DOMAIN} SIP/2.0"
+    assert not any(m.method == "REGISTER" for m in gw_proxy.requests)  # rings never come here
+
+
+async def test_wrong_password_is_refused(gw_proxy) -> None:
+    conn = await _cloud_conn(gw_proxy, password="wrong")
+    try:
+        with pytest.raises(SipError, match="403"):
+            await conn.message("*8*19*20##")
+    finally:
+        await conn.close()
+
+
+async def test_call_through_the_cloud(gw_proxy) -> None:
+    """INVITE: 407, ACK, INVITE again with CSeq + 1; then RTP keep-alives open the relay."""
+    conn = await _cloud_conn(gw_proxy)
+    call = DoorCall(conn, "212")
+    try:
+        await call.start()
+        for _ in range(100):
+            if len({addr for _, addr in gw_proxy.relay_packets}) == 2:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await call.hangup()
+        await conn.close()
+    invites = [m for m in gw_proxy.requests if m.method == "INVITE"]
+    ack = next(m for m in gw_proxy.requests if m.method == "ACK")
+    assert [i.header("CSeq") for i in invites] == ["1 INVITE", "2 INVITE"]
+    assert ack.header("CSeq") == "1 ACK" and ";tag=" not in (invites[0].header("To") or "")
+    assert invites[1].header("Proxy-Authorization") and "a=DEVADDR:212" in invites[1].body
+    assert ";ob>" in invites[1].header("Contact")
+    assert len({addr for _, addr in gw_proxy.relay_packets}) == 2  # from our audio and video ports
+    assert all(len(data) == 12 + 10 and data[1] & 0x7F == 127 for data, _ in gw_proxy.relay_packets)

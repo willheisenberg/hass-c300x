@@ -1,48 +1,131 @@
 # BTicino Classe 300X for Home Assistant
 
-**Local** Home Assistant integration for the BTicino Classe 300X (C300X) video door entry system, installable through [HACS](https://hacs.xyz).
+Home Assistant integration for the BTicino Classe 300X (C300X) video door entry system, installable through [HACS](https://hacs.xyz).
 
-The BTicino cloud is only used once, during setup: it provides the gateway's OpenWebNet password and signs a SIP certificate. After that, everything stays on your local network between Home Assistant and the gateway (OpenWebNet on port 20000, SIP over TLS on port 5061, SRTP for audio and video).
+The integration has two ways of reaching the gateway:
+
+- **Local**:
+  - OpenWebNet on port 20000: ring and door events, opening locks.
+  - SIP over TLS on port 5061: camera, speaker, opening locks.
+  - SRTP for audio and video.
+
+  Viewing a door station, talking to it and opening locks work without the internet.
+- **Cloud SIP** (the Door Entry app's SIP account): the doorbell call itself. The gateway forwards a ring only to the cloud, like it does for the app on your phone. It is used to see the visitor while it rings and to answer the call. The bus still reports rings when the cloud is down.
+
+When the gateway cannot be reached directly (it dropped off the Wi-Fi of the router, or the network in between is down) while it is still online, opening locks and calling a door station (live view, *Refresh image*, speaker) go through the cloud SIP proxy instead. Home Assistant also starts in that case. Ring and door events need the bus: they come back once the gateway is reachable again. If the gateway itself is offline, neither way works.
+
+During setup, the BTicino cloud provides the gateway's OpenWebNet password and SIP credentials, and signs a SIP certificate.
 
 ## Features
 
 | Entity | Description |
 |---|---|
-| `event` Doorbell | Fired when someone rings (`address` attribute = door station) |
-| `event` Door | Fired when the door is opened (app, indoor unit or Home Assistant) |
-| `binary_sensor` Ringing | On while the door station is ringing |
-| `binary_sensor` Call in progress | Diagnostic: Home Assistant is in a call with the door station |
-| `button` Open door | One entity per configured lock |
+| `event` Doorbell | Someone rings. Attributes `address` (door station) and `name` (see *Names*) |
+| `event` Door | A lock was opened, from the app, an indoor unit or Home Assistant. Attributes `address`, `name` and `source` (`4` = the app, `4xxx` = an indoor unit) |
+| `binary_sensor` Ringing | On while a door station rings |
+| `binary_sensor` Call in progress | Diagnostic: Home Assistant is in a call with a door station |
+| `binary_sensor` Cloud connection | Diagnostic: registered to the cloud SIP server (needed to answer) |
+| `button` Answer / Hang up | Pick up the ringing call, end it (or decline it while it rings). Unavailable when there is nothing to answer or end |
+| `button` Open door / Open lock *n* | One per configured lock |
 | `button` Stair light | Only if an address is configured (untested) |
-| `button` Refresh image | Calls the door station for a few seconds to update the image |
-| `camera` | Live video (MJPEG, 400×288, 10 fps) when opened; last image otherwise |
+| `button` Refresh image | Calls the main door station for a few seconds to update its image |
+| `camera` (one per door station) | Live view with sound; last image otherwise |
 | `media_player` Speaker | Plays a file, a stream or a TTS message on the door station speaker |
 
-Example: play a message when someone rings.
+### Door stations and addresses
+
+Every door station, lock and actuator has a bus address.
+
+- **Door stations.** Ring once at each door station and look at the `address` attribute of the Doorbell event. That address goes into the *Door stations* option. Each door station gets its own camera.
+- **Locks.** Open each door from the app and read the address on the Door event.
+- **Other actuators.** A lock address can be any bus actuator. On some installations, calling the elevator is one.
+
+### When someone rings
+
+While a door station rings, its camera shows the visitor without answering: the indoor units and the phones keep ringing. **Answer** takes the call. The others stop ringing, and the speaker now talks to the visitor. **Hang up** ends the call.
+
+Some locks only open during a call with their door station, for example the pedestrian door of a gate station. Its address is the station's own. List these locks under *Locks only after a ring*. Their buttons are unavailable while that station does not ring or talk.
+
+A cloud ring that the bus does not confirm is ignored while the bus connection is up: no event, no answer, no video. The cloud INVITE alone is not authenticated.
+
+### Live view and listening
+
+Opening a camera calls its door station: the station's screen and camera light turn on. Home Assistant's go2rtc plays the video and the station sound in the browser over WebRTC. The integration serves them on `127.0.0.1` only, behind a random path. The station microphone is very quiet, so its sound is amplified (+24 dB).
+
+Still images (dashboard cards) show the last image of each door station, kept over restarts. It is renewed after every ring and live view, and every hour from 7:00 to 22:00 (options *Image refresh*, *from*, *until*). Every refresh is a short call: the station screen lights up for a few seconds. Right after installation, or after adding a station, the missing images are fetched within a minute. The *Refresh image* button renews the main station's image at any time.
+
+### Examples
+
+Save a snapshot of the ringing door station:
+
+```yaml
+automation:
+  - alias: Doorbell snapshot
+    triggers:
+      - trigger: state
+        entity_id: event.classe_300x_doorbell
+    actions:
+      - delay: 3   # the first images arrive about 2 s after the ring
+      - action: camera.snapshot
+        target:
+          entity_id: >
+            {{ {'21': 'camera.classe_300x_gate', '210': 'camera.classe_300x'}
+               .get(trigger.to_state.attributes.address, 'camera.classe_300x') }}
+        data:
+          filename: "/config/www/rings/{{ now().strftime('%Y%m%d_%H%M%S') }}.jpg"
+```
+
+Play a message when someone rings:
 
 ```yaml
 automation:
   - alias: Message at the door
     triggers:
       - trigger: state
-        entity_id: event.home_doorbell
+        entity_id: event.classe_300x_doorbell
     actions:
+      - action: button.press
+        target:
+          entity_id: button.classe_300x_answer
       - action: tts.speak
         target:
           entity_id: tts.google_translate_en_com
         data:
-          media_player_entity_id: media_player.home_speaker
+          media_player_entity_id: media_player.classe_300x_speaker
           message: "Hello, I'll be right down."
 ```
 
-> The door station rejects calls while it is ringing (about 30 s). The message is therefore played once the ringing is over, or after someone has answered and hung up. If the door station is busy, the action fails with an explicit error.
+Without answering, the message is played once the ringing is over, because a door station refuses our calls while it rings. If the visitor hung up less than 15 s ago, the message is refused rather than played to an empty door.
+
+A dashboard card per door station comes with the integration (`custom:doorentry-camera-card`, no extra installation): the last image, a **Live** button (video and sound, right in the card) and the buttons of that station. Buttons with `confirm: true` must be tapped twice.
+
+```yaml
+type: custom:doorentry-camera-card
+entity: camera.classe_300x_gate
+title: Gate
+buttons:
+  - entity: button.classe_300x_open_lock_21
+    name: Door
+    icon: mdi:door-sliding
+    confirm: true
+  - entity: button.classe_300x_open_lock_230
+    name: Whole gate
+    icon: mdi:gate
+    confirm: true
+  - button.classe_300x_answer
+  - button.classe_300x_hang_up
+```
+
+The live view in the card stops by itself after about 3 minutes, like every call, and when you leave the dashboard.
+
+Entity IDs depend on your device and station names: check them in *Settings → Devices & services*.
 
 ## Installation
 
-1. HACS → ⋮ menu → *Custom repositories* → `https://github.com/grm/hass-c300x`, category *Integration*.
+1. HACS → ⋮ menu → *Custom repositories* → `https://github.com/willheisenberg/hass-c300x`, category *Integration*.
 2. Install **BTicino Classe 300X**, then restart Home Assistant.
 3. *Settings → Devices & services → Add integration → BTicino Classe 300X*.
-4. Sign in with your **Door Entry** app account, pick the installation, then check the gateway's local IP address (give it a fixed lease in your router or DHCP server).
+4. Sign in with your **Door Entry** app account, pick the installation, then check the gateway's local IP address. Give it a fixed lease in your router or DHCP server.
 
 The integration reuses the installation's existing SIP account (the app's one) with a new private key. It only creates one if there is none.
 
@@ -55,21 +138,25 @@ The SIP certificate signed by the cloud is valid for about 2 years.
 
 ### Requirements
 
-- Home Assistant 2025.2 or newer, with `ffmpeg` (already included in Home Assistant OS and the official Docker image).
-- **libspeex**, only for the speaker: the door station only accepts the Speex codec. Without it, everything else works and the speaker returns a clear error. On Debian or Ubuntu: `apt install libspeex1`. On macOS: `brew install speex`.
+- Home Assistant 2025.2 or newer, with `ffmpeg`, which is already included in Home Assistant OS and the official Docker image.
+- The Speex codec of the door station comes from the [`speex-codec`](https://pypi.org/project/speex-codec/) package, which Home Assistant installs. Wheels with libspeex built in are available for Linux (x86_64, aarch64, glibc and musl) and macOS. Nothing has to be installed by hand.
 
 ## Options
 
-- **Door station address** (`20` by default): door station called for video and audio.
+- **Door stations** (`20` by default): addresses of the door stations with a camera, comma-separated, main one first. The main one is used by the speaker outside of a doorbell call and by *Refresh image*.
 - **Lock addresses** (`20` by default): comma-separated list, one button per lock.
+- **Locks only after a ring**: locks that only open during a call with their door station (see above).
 - **Stair light address**: empty by default.
-- **Speaker gain** (18 dB by default): compression and amplification of the messages played.
+- **Speaker gain** (18 dB by default): amplification of what is played on the door station speaker (messages).
+- **Names**: for example `21=Gate, 210=Front door, 230=Garage`. They name the cameras and the lock buttons, and appear as the `name` attribute of the events.
+- **Image refresh** (60 min by default), **from** (7:00) and **until** (22:00): minutes between two images of every door station, only within these times (across midnight if *until* is earlier). Skipped while it rings or talks. 0 = only after rings and live views.
+- **Record answered calls** (off by default): saves what the visitor says during a call answered from Home Assistant, as a WAV file in `doorentry_recordings` in the configuration folder. Recording people may require their consent: tell them, for example in the message you play.
 
 ## Limitations
 
-- **No video while ringing**: the gateway answers "busy" (486) as long as the door station is ringing.
-- The camera image is **not** refreshed in the background. Each refresh is a call that turns on the door station's screen and light. Use the *Refresh image* button or open the live view.
-- **One-way** audio (Home Assistant → door station). There is no two-way intercom from Home Assistant, because the door station is half-duplex.
+- One call at a time per gateway: opening another camera ends an idle view of the previous station.
+- A door station refuses local calls while it rings (about 30 s). Without the cloud connection there is no video and no answering during that time.
+- Through the cloud, opening and calls take about 2 s longer. While the bus connection is down the cloud is used right away; otherwise the gateway is given up after 2 s.
 - Calls are limited to 3 minutes.
 - Not field-tested: the stair light and SIP account creation (for installations that have none).
 

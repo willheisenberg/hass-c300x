@@ -16,13 +16,16 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_EMAIL, CONF_HOST, CONF_PASSWORD
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.selector import NumberSelector, NumberSelectorConfig
+from homeassistant.helpers.selector import NumberSelector, NumberSelectorConfig, TimeSelector
 
 from .const import (
     CONF_CA,
     CONF_CERT,
     CONF_DEVADDR,
     CONF_GATEWAY_ID,
+    CONF_IMAGE_FROM,
+    CONF_IMAGE_INTERVAL,
+    CONF_IMAGE_UNTIL,
     CONF_KEY,
     CONF_LOCKS,
     CONF_NAMES,
@@ -35,6 +38,9 @@ from .const import (
     CONF_STAIR_LIGHT,
     CONF_TALK_GAIN,
     DEFAULT_DEVADDR,
+    DEFAULT_IMAGE_FROM,
+    DEFAULT_IMAGE_INTERVAL,
+    DEFAULT_IMAGE_UNTIL,
     DEFAULT_LOCKS,
     DEFAULT_TALK_GAIN,
     DOMAIN,
@@ -239,6 +245,11 @@ class DoorEntryOptionsFlow(OptionsFlow):
             vol.Required(CONF_TALK_GAIN, default=options.get(CONF_TALK_GAIN, DEFAULT_TALK_GAIN)): NumberSelector(
                 NumberSelectorConfig(min=0, max=36, step=1, unit_of_measurement="dB")
             ),
+            vol.Required(
+                CONF_IMAGE_INTERVAL, default=options.get(CONF_IMAGE_INTERVAL, DEFAULT_IMAGE_INTERVAL)
+            ): NumberSelector(NumberSelectorConfig(min=0, max=1440, step=5, unit_of_measurement="min")),
+            vol.Required(CONF_IMAGE_FROM, default=options.get(CONF_IMAGE_FROM, DEFAULT_IMAGE_FROM)): TimeSelector(),
+            vol.Required(CONF_IMAGE_UNTIL, default=options.get(CONF_IMAGE_UNTIL, DEFAULT_IMAGE_UNTIL)): TimeSelector(),
             vol.Optional(CONF_RECORD_CALLS, default=options.get(CONF_RECORD_CALLS, False)): bool,
         })
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

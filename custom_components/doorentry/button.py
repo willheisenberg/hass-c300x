@@ -98,6 +98,16 @@ class AnswerButton(DoorEntryEntity, ButtonEntity):
     def __init__(self, entry: DoorEntryConfigEntry) -> None:
         super().__init__(entry, "answer")
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self.gateway.add_call_listener(self.async_write_ha_state))
+
+    @property
+    def available(self) -> bool:
+        """Only while it rings."""
+        return self.gateway.can_answer
+
+
     async def async_press(self) -> None:
         try:
             await self.gateway.answer()
@@ -113,6 +123,16 @@ class HangUpButton(DoorEntryEntity, ButtonEntity):
 
     def __init__(self, entry: DoorEntryConfigEntry) -> None:
         super().__init__(entry, "hang_up")
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self.gateway.add_call_listener(self.async_write_ha_state))
+
+    @property
+    def available(self) -> bool:
+        """Only while it rings or a call is up."""
+        return self.gateway.can_hang_up
+
 
     async def async_press(self) -> None:
         try:

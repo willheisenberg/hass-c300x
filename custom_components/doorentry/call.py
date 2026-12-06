@@ -6,6 +6,7 @@ H264 video from the gateway, Speex 8 kHz both ways. See docs/field_tests.md § 4
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import random
@@ -24,6 +25,9 @@ _LOGGER = logging.getLogger(__name__)
 SPEEX_PT = 98
 SPEEX_FRAME_BYTES = 320  # 160 samples s16le = 20 ms at 8 kHz
 MAX_GOP_NALS = 600
+# RTP keep-alive towards the cloud media relay (RFC 6263 § 4.6): a payload type nobody uses
+KEEPALIVE_PT = 127
+KEEPALIVE_INTERVAL = 5.0
 VFU_BODY = (
     '<?xml version="1.0" encoding="utf-8" ?><media_control><vc_primitive><to_encoder>'
     "<picture_fast_update></picture_fast_update></to_encoder></vc_primitive></media_control>"
@@ -171,8 +175,11 @@ class DoorCall:
         self.ended = asyncio.Event()
         self.video = VideoStream()
         self._video = _Rtp(self.video.on_packet)
-        self._audio = _Rtp(None)
+        self._audio_listeners: list[Callable[[bytes], None]] = []
+        self._audio = _Rtp(self._on_audio)
         self._transports: list[asyncio.BaseTransport] = []
+        self._rtp_ports: tuple[asyncio.BaseTransport, ...] = ()
+        self._keepalive_task: asyncio.Task | None = None
         self._audio_key = new_inline_key()
         self._video_key = new_inline_key()
         self._audio_dst: tuple[str, int] | None = None
@@ -190,6 +197,19 @@ class DoorCall:
     def add_video_listener(self, listener: Callable[[bytes], None]) -> Callable[[], None]:
         """Receive Annex-B NAL units, starting with a keyframe."""
         return self.video.add_listener(listener)
+
+    def add_audio_listener(self, listener: Callable[[bytes], None]) -> Callable[[], None]:
+        """Receive the door station's decrypted RTP audio packets (Speex)."""
+        self._audio_listeners.append(listener)
+        return lambda: self._audio_listeners.remove(listener) if listener in self._audio_listeners else None
+
+    def _on_audio(self, packet: bytes) -> None:
+        for listener in list(self._audio_listeners):
+            listener(packet)
+
+    @property
+    def audio_pt(self) -> int:
+        return self._audio_pt
 
     @property
     def can_talk(self) -> bool:
@@ -241,6 +261,7 @@ class DoorCall:
         audio_t, audio_port = await _bind_pair(loop, self._audio)
         video_t, video_port = await _bind_pair(loop, self._video)
         self._transports = [*audio_t, *video_t]
+        self._rtp_ports = (audio_t[0], video_t[0])
         try:
             await self._invite(audio_port, video_port, timeout)
         except BaseException:
@@ -252,17 +273,25 @@ class DoorCall:
 
     async def _invite(self, audio_port: int, video_port: int, timeout: float) -> None:
         offer = build_offer(self.conn.local_ip, self.devaddr, audio_port, video_port, self._audio_key, self._video_key)
-        branch = "z9hG4bK" + uuid.uuid4().hex[:16]
-        await self.conn.send(self._request(
-            "INVITE", self.conn.target, self._cseq, branch=branch,
-            extra=[
-                f"Contact: {self.conn.contact()}",
-                "Allow: INVITE, ACK, CANCEL, OPTIONS, BYE, MESSAGE, INFO, UPDATE",
-                "Content-Type: application/sdp",
-            ],
-            body=offer,
-        ))
-        resp = await self.conn.wait_response("INVITE", timeout)
+        for _attempt in range(2):
+            branch = "z9hG4bK" + uuid.uuid4().hex[:16]
+            await self.conn.send(self._request(
+                "INVITE", self.conn.target, self._cseq, branch=branch,
+                extra=[
+                    f"Contact: {self.conn.contact()}",
+                    "Allow: INVITE, ACK, CANCEL, OPTIONS, BYE, MESSAGE, INFO, UPDATE",
+                    "Content-Type: application/sdp",
+                ],
+                body=offer,
+            ))
+            resp = await self.conn.wait_response("INVITE", timeout)
+            if resp.status not in (401, 407) or not self.conn.take_challenge(resp):
+                break
+            # the cloud proxy wants Digest authentication: ACK the challenge, send it again
+            to, self._to = self._to, resp.header("To") or self._to
+            await self.conn.send(self._request("ACK", self.conn.target, self._cseq, branch=branch))
+            self._to = to
+            self._cseq += 1
         if resp.status >= 300:
             # ACK for a non-2xx final response reuses the INVITE branch
             self._to = resp.header("To") or self._to
@@ -293,6 +322,25 @@ class DoorCall:
             self._audio.srtp = SrtpContext(audio["key"])
             self._audio_dst = (host, audio["port"])
             self._audio_pt = audio["pt"]
+        if self.conn.media_relay and host:
+            targets = [(transport, (host, m["port"]), key)
+                       for m, transport, key in ((audio, self._rtp_ports[0], self._audio_key),
+                                                 (video, self._rtp_ports[1], self._video_key))
+                       if m and m["port"]]
+            self._keepalive_task = asyncio.create_task(self._keepalive(targets))
+
+    async def _keepalive(self, targets: list[tuple[asyncio.DatagramTransport, tuple[str, int], str]]) -> None:
+        """RTP keep-alive (RFC 6263 § 4.6, unused payload type) from our ports: the media relay of the
+        cloud learns our address behind NAT from it, then sends the video and the sound there."""
+        streams = [(t, dest, SrtpContext(key), int.from_bytes(os.urandom(4), "big")) for t, dest, key in targets]
+        seq = int.from_bytes(os.urandom(2), "big")
+        with contextlib.suppress(asyncio.CancelledError):
+            while not self.ended.is_set():
+                for transport, dest, ctx, ssrc in streams:
+                    transport.sendto(ctx.protect(struct.pack("!BBHII", 0x80, KEEPALIVE_PT, seq & 0xFFFF, 0, ssrc)),
+                                     dest)
+                seq += 1
+                await asyncio.sleep(KEEPALIVE_INTERVAL)
 
     async def request_keyframe(self) -> None:
         if self.ended.is_set():
@@ -348,6 +396,9 @@ class DoorCall:
         )
 
     def _close_media(self) -> None:
+        if self._keepalive_task:
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
         for transport in self._transports:
             transport.close()
         self._transports = []

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import logging
+import secrets
 import ssl
 
 from aiohttp import web
-from homeassistant.components.camera import Camera, async_get_still_stream
+from homeassistant.components.camera import Camera, CameraEntityFeature, async_get_still_stream
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -13,6 +14,7 @@ from . import DoorEntryConfigEntry
 from .const import CONF_NAMES
 from .entity import DoorEntryEntity
 from .openwebnet import parse_names
+from .rtsp import RtspServer
 from .sip import SipBusy, SipError
 
 _LOGGER = logging.getLogger(__name__)
@@ -22,10 +24,20 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: DoorEntryConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     gateway = entry.runtime_data
+    # Live view with sound for go2rtc, on 127.0.0.1 behind a random path
+    token = secrets.token_urlsafe(16)
+
+    def authorize(path: str) -> str | None:
+        prefix, _, station = path.strip("/").partition("/")
+        return station if secrets.compare_digest(prefix, token) and station in gateway.stations else None
+
+    server = RtspServer(gateway.live, authorize)
+    entry.async_on_unload(server.stop)
     names = parse_names(entry.options.get(CONF_NAMES, ""))
     multiple = len(gateway.stations) > 1
     async_add_entities(
-        DoorCamera(entry, station, i == 0, names.get(station, f"Station {station}") if multiple else None)
+        DoorCamera(entry, station, i == 0, names.get(station, f"Station {station}") if multiple else None,
+                   server, f"/{token}/{station}")
         for i, station in enumerate(gateway.stations)
     )
 
@@ -45,15 +57,19 @@ class DoorCamera(DoorEntryEntity, Camera):
 
     _attr_name = None
     _attr_frame_interval = 0.1  # the door station sends 10 images/s
+    _attr_supported_features = CameraEntityFeature.STREAM
     content_type = "image/jpeg"
 
-    def __init__(self, entry: DoorEntryConfigEntry, station: str, main: bool, name: str | None) -> None:
+    def __init__(self, entry: DoorEntryConfigEntry, station: str, main: bool, name: str | None,
+                 server: RtspServer, path: str) -> None:
         # the main camera keeps the key of the single-station versions (same entity)
         DoorEntryEntity.__init__(self, entry, "camera" if main else f"camera_{station}")
         Camera.__init__(self)
         self.station = station
         self._attr_name = name
         self._attr_extra_state_attributes = {"address": station}
+        self._server = server
+        self._path = path
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -65,6 +81,10 @@ class DoorCamera(DoorEntryEntity, Camera):
 
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
         return self.gateway.current_image(self.station)
+
+    async def stream_source(self) -> str | None:
+        """For go2rtc (WebRTC in the browser): video, sound and the microphone backchannel (rtsp.py)."""
+        return f"rtsp://127.0.0.1:{await self._server.start()}{self._path}"
 
     async def _next_image(self) -> bytes | None:
         return await self.gateway.next_image(station=self.station)
@@ -81,3 +101,4 @@ class DoorCamera(DoorEntryEntity, Camera):
         except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
             _LOGGER.warning("Could not call the door station: %s", err)
         return None
+

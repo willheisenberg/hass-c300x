@@ -124,6 +124,7 @@ class EarlyVideo:
         self._audio_dst: tuple[str, int] | None = None
         self._audio_pt = 96
         self.stopped = False
+        self.ended = asyncio.Event()
 
     @property
     def packets(self) -> int:
@@ -237,6 +238,7 @@ class EarlyVideo:
         if self.stopped:
             return
         self.stopped = True
+        self.ended.set()
         for transport in self._transports:
             transport.close()
         self._transports = []

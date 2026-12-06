@@ -1,18 +1,22 @@
 {
   "domain": "doorentry",
   "name": "BTicino Classe 300X",
+  "after_dependencies": [
+    "frontend"
+  ],
   "codeowners": [
-    "@grm"
+    "@willheisenberg"
   ],
   "config_flow": true,
   "dependencies": [
     "ffmpeg",
+    "http",
     "media_source"
   ],
-  "documentation": "https://github.com/grm/hass-c300x",
+  "documentation": "https://github.com/willheisenberg/hass-c300x",
   "integration_type": "device",
   "iot_class": "local_push",
-  "issue_tracker": "https://github.com/grm/hass-c300x/issues",
+  "issue_tracker": "https://github.com/willheisenberg/hass-c300x/issues",
   "requirements": [
     "speex-codec==1.0.0"
   ],

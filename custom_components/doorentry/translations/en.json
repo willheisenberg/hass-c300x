@@ -69,7 +69,10 @@
           "talk_gain": "Speaker gain",
           "names": "Names",
           "record_calls": "Record answered calls",
-          "ring_locks": "Locks only after a ring"
+          "ring_locks": "Locks only after a ring",
+          "image_interval": "Image refresh",
+          "image_from": "Image refresh from",
+          "image_until": "Image refresh until"
         },
         "data_description": {
           "devaddr": "Addresses of the door stations with a camera, separated by commas (one camera entity each), the main one first: it is used for the speaker and the refresh image button. 20 for a single door station; a ring shows the address of its station in the doorbell event.",
@@ -78,7 +81,10 @@
           "talk_gain": "Amplification of the messages played on the door station speaker.",
           "names": "Optional, for example 21=Front door, 230=Gate 1. The number is the bus address shown as attribute address of the doorbell and door events (door station of a ring, lock of an opening); the name appears as attribute name.",
           "record_calls": "Saves what the visitor says during a call answered from Home Assistant as a WAV file in the folder doorentry_recordings of the configuration. Off by default: recording people may require their consent.",
-          "ring_locks": "Optional, comma-separated: locks of a door station that only open while it rings or talks, for example the pedestrian door of a gate station (its address is the station's). Their buttons are unavailable otherwise."
+          "ring_locks": "Optional, comma-separated: locks of a door station that only open while it rings or talks, for example the pedestrian door of a gate station (its address is the station's). Their buttons are unavailable otherwise.",
+          "image_interval": "Minutes between two new images of every door station (each one is a short call: the station screen lights up). 0 = only after rings and live views. The last images are kept over restarts.",
+          "image_from": "Not before this time.",
+          "image_until": "Not after this time, so the door stations stay dark at night. If it is earlier than the start, the period goes across midnight."
         }
       }
     },

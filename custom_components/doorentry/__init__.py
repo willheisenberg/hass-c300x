@@ -3,23 +3,33 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import shutil
 import ssl
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
+from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_CA,
     CONF_CERT,
     CONF_DEVADDR,
     CONF_GATEWAY_ID,
+    CONF_IMAGE_FROM,
+    CONF_IMAGE_INTERVAL,
+    CONF_IMAGE_UNTIL,
     CONF_KEY,
     CONF_OPEN_PASSWORD,
     CONF_RECORD_CALLS,
@@ -27,6 +37,9 @@ from .const import (
     CONF_SIP_HA1,
     CONF_SIP_PASSWORD,
     DEFAULT_DEVADDR,
+    DEFAULT_IMAGE_FROM,
+    DEFAULT_IMAGE_INTERVAL,
+    DEFAULT_IMAGE_UNTIL,
     DOMAIN,
     RECORDINGS_DIR,
     RENEW_BEFORE,
@@ -40,6 +53,8 @@ from .sip import SipError, make_ssl_context
 
 _LOGGER = logging.getLogger(__name__)
 
+FIRST_IMAGE_DELAY = 30  # s after startup, once the connections are up
+
 PLATFORMS = [
     Platform.BINARY_SENSOR,
     Platform.BUTTON,
@@ -49,6 +64,21 @@ PLATFORMS = [
 ]
 
 type DoorEntryConfigEntry = ConfigEntry[DoorGateway]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+# Dashboard card "custom:doorentry-camera-card": image, live view with sound and talk, door buttons
+CARD_FILE = Path(__file__).parent / "frontend" / "doorentry-camera-card.js"
+CARD_URL = "/doorentry/doorentry-camera-card.js"
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    await hass.http.async_register_static_paths([StaticPathConfig(CARD_URL, str(CARD_FILE), True)])
+    # a new version of the file gets a new URL, so browsers do not keep the old one
+    if "frontend" in hass.config.components:
+        mtime = await hass.async_add_executor_job(lambda: int(CARD_FILE.stat().st_mtime))
+        add_extra_js_url(hass, f"{CARD_URL}?v={mtime}")
+    return True
 
 
 def _issue_id(entry: ConfigEntry) -> str:
@@ -92,18 +122,30 @@ async def _async_renew(hass: HomeAssistant, entry: DoorEntryConfigEntry) -> str 
     return None
 
 
-async def _async_check_gateway(data: Mapping[str, Any]) -> bool:
-    """False if the gateway rejects PswOpen."""
+def _cannot_connect(data: Mapping[str, Any]) -> ConfigEntryNotReady:
+    return ConfigEntryNotReady(
+        translation_domain=DOMAIN,
+        translation_key="cannot_connect",
+        translation_placeholders={"host": data[CONF_HOST]},
+    )
+
+
+def _has_cloud_sip(data: Mapping[str, Any]) -> bool:
+    return bool(data.get(CONF_SIP_PASSWORD) or data.get(CONF_SIP_HA1))
+
+
+async def _async_check_gateway(data: Mapping[str, Any]) -> bool | None:
+    """False if the gateway rejects PswOpen, None if it cannot be reached but the cloud can stand in."""
     try:
         await test_connection(data[CONF_HOST], data[CONF_OPEN_PASSWORD])
     except AuthError:
         return False
     except (OSError, TimeoutError, ConnectionError) as err:
-        raise ConfigEntryNotReady(
-            translation_domain=DOMAIN,
-            translation_key="cannot_connect",
-            translation_placeholders={"host": data[CONF_HOST]},
-        ) from err
+        if _has_cloud_sip(data):
+            # often off the Wi-Fi for a while: the cloud opens and calls meanwhile, the bus comes back later
+            _LOGGER.warning("Gateway %s not reachable (%r): starting through the cloud", data[CONF_HOST], err)
+            return None
+        raise _cannot_connect(data) from err
     return True
 
 
@@ -123,11 +165,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: DoorEntryConfigEntry) ->
     _update_expiry_issue(hass, entry, expiry)
 
     # PswOpen rejected (gateway reset): fetch the new one if we can
-    if not await _async_check_gateway(entry.data) and (
+    reachable = await _async_check_gateway(entry.data)
+    if reachable is False and (
         not can_renew
         or renewed
         or await _async_renew(hass, entry) is not None
-        or not await _async_check_gateway(entry.data)
+        or await _async_check_gateway(entry.data) is False
     ):
         raise ConfigEntryAuthFailed(translation_domain=DOMAIN, translation_key="invalid_open_password")
 
@@ -155,16 +198,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: DoorEntryConfigEntry) ->
         sip_ha1=data.get(CONF_SIP_HA1),
         record_dir=hass.config.path(RECORDINGS_DIR) if entry.options.get(CONF_RECORD_CALLS) else None,
     )
-    try:
-        await gateway.test_sip()
-    except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
-        raise ConfigEntryNotReady(
-            translation_domain=DOMAIN,
-            translation_key="cannot_connect",
-            translation_placeholders={"host": data[CONF_HOST]},
-        ) from err
+    if reachable is not None:
+        try:
+            await gateway.test_sip()
+        except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
+            raise _cannot_connect(data) from err
 
     entry.runtime_data = gateway
+    await _async_setup_images(hass, entry, gateway)
     await gateway.start()
     entry.async_on_unload(gateway.close)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
@@ -183,6 +224,61 @@ async def async_setup_entry(hass: HomeAssistant, entry: DoorEntryConfigEntry) ->
     return True
 
 
+def image_time(now: dt.time, start: dt.time, end: dt.time) -> bool:
+    """Within the image refresh period: from start to end, across midnight if end is earlier."""
+    if start == end:
+        return True
+    if start < end:
+        return start <= now < end
+    return now >= start or now < end
+
+
+def _images_dir(hass: HomeAssistant, entry: ConfigEntry) -> Path:
+    return Path(hass.config.path(".storage", f"{DOMAIN}_images", entry.entry_id))
+
+
+def _load_images(folder: Path, stations: list[str]) -> dict[str, bytes]:
+    return {s: (folder / f"{s}.jpg").read_bytes() for s in stations if (folder / f"{s}.jpg").is_file()}
+
+
+def _save_image(folder: Path, station: str, image: bytes) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / f"{station}.jpg.tmp"
+    tmp.write_bytes(image)
+    tmp.replace(folder / f"{station}.jpg")
+
+
+async def _async_setup_images(hass: HomeAssistant, entry: DoorEntryConfigEntry, gateway: DoorGateway) -> None:
+    """Keep the last image of each door station over restarts, and renew it every few minutes."""
+    folder = _images_dir(hass, entry)
+    gateway.images.update(await hass.async_add_executor_job(_load_images, folder, gateway.stations))
+    gateway.last_image = gateway.images.get(gateway.stations[0])
+
+    @callback
+    def _store(station: str, image: bytes) -> None:
+        hass.async_add_executor_job(_save_image, folder, station, image)
+
+    entry.async_on_unload(gateway.add_image_listener(_store))
+
+    interval = int(entry.options.get(CONF_IMAGE_INTERVAL, DEFAULT_IMAGE_INTERVAL))
+    if interval <= 0:
+        return
+
+    start = dt.time.fromisoformat(entry.options.get(CONF_IMAGE_FROM, DEFAULT_IMAGE_FROM))
+    end = dt.time.fromisoformat(entry.options.get(CONF_IMAGE_UNTIL, DEFAULT_IMAGE_UNTIL))
+
+    async def _refresh(_now: dt.datetime) -> None:
+        if not image_time(dt_util.now().time(), start, end):
+            return
+        await gateway.refresh_images()
+
+    entry.async_on_unload(async_track_time_interval(
+        hass, _refresh, dt.timedelta(minutes=interval), name=f"{DOMAIN} image refresh", cancel_on_shutdown=True))
+    if any(station not in gateway.images for station in gateway.stations):
+        # no image yet (new installation, new station): do not wait for the first interval
+        entry.async_on_unload(async_call_later(hass, FIRST_IMAGE_DELAY, _refresh))
+
+
 async def _async_reload(hass: HomeAssistant, entry: DoorEntryConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)
 
@@ -193,3 +289,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: DoorEntryConfigEntry) -
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     ir.async_delete_issue(hass, DOMAIN, _issue_id(entry))
+    await hass.async_add_executor_job(shutil.rmtree, _images_dir(hass, entry), True)

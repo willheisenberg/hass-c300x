@@ -116,12 +116,50 @@ class RingCall:
 
 
 class CloudConnection(SipConnection):
-    """TLS connection to the cloud proxy (``ssl_context=None`` only for tests on localhost)."""
+    """TLS connection to the cloud proxy (``ssl_context=None`` only for tests on localhost).
+
+    With credentials it can also reach the gateway through the proxy, like the local connection
+    (commands and calls), without registering: the proxy asks for Digest authentication (407) and
+    relays the media.
+    """
+
+    media_relay = True
 
     def __init__(self, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext | None,
-                 host: str = CLOUD_HOST, port: int = CLOUD_PORT) -> None:
-        super().__init__(host, gateway_id, sip_account, ssl_context)
+                 host: str = CLOUD_HOST, port: int = CLOUD_PORT, *, target_user: str = RING_CALLERS[0],
+                 password: str | None = None, ha1: str | None = None) -> None:
+        super().__init__(host, gateway_id, sip_account, ssl_context, target_user)
         self.port = port
+        self._password, self._ha1 = password, ha1
+        self._challenge: dict[str, str] | None = None
+        self._nc = 0
+
+    def contact(self) -> str:
+        # RFC 5626 outbound: in-dialog requests come back over this connection (we are behind NAT)
+        return f"<sip:{self.username}@{self.local_ip}:{self.local_port};transport=tls;ob>"
+
+    def take_challenge(self, response: SipMessage) -> bool:
+        if not (self._password or self._ha1) or response.status not in (401, 407):
+            return False
+        header = "WWW-Authenticate" if response.status == 401 else "Proxy-Authenticate"
+        challenge = parse_challenge(response.header(header) or "")
+        if "nonce" not in challenge:
+            return False
+        if self._challenge and challenge["nonce"] == self._challenge["nonce"] and "stale" not in challenge:
+            return False  # our answer to this very challenge was refused: wrong credentials
+        challenge["_header"] = "Authorization" if response.status == 401 else "Proxy-Authorization"
+        self._challenge, self._nc = challenge, 0
+        return True
+
+    def build_request(self, method: str, uri: str, **kwargs) -> str:
+        if self._challenge and method not in ("ACK", "CANCEL"):
+            self._nc += 1
+            auth = self._challenge["_header"] + ": " + authorization_header(
+                self._challenge, method=method, uri=uri, username=self.username,
+                password=self._password, ha1=None if self._password else self._ha1, nc=self._nc,
+            )
+            kwargs["extra"] = [*kwargs.get("extra", ()), auth]
+        return super().build_request(method, uri, **kwargs)
 
     async def connect(self, timeout: float = 10) -> None:
         self._reader, self._writer = await asyncio.wait_for(
@@ -189,6 +227,16 @@ class CloudSip:
         self.ringing: dict[str, RingCall] = {}
         self.calls: dict[str, RingCall] = {}  # answered by us
         self._retransmit: dict[str, asyncio.Task] = {}
+
+    async def open_connection(self, target_user: str = RING_CALLERS[0], timeout: float = 10) -> CloudConnection:
+        """A separate connection to the gateway through the proxy, for commands and calls.
+
+        It is not registered: doorbell rings never arrive on it.
+        """
+        conn = CloudConnection(self.gateway_id, self.sip_account, self._ssl, self._host, self._port,
+                               target_user=target_user, password=self._password, ha1=self._ha1)
+        await conn.connect(timeout)
+        return conn
 
     # -- lifecycle -------------------------------------------------------------------------------
 

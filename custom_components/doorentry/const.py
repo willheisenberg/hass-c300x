@@ -29,6 +29,15 @@ CONF_TALK_GAIN: Final = "talk_gain"
 CONF_NAMES: Final = "names"
 CONF_RECORD_CALLS: Final = "record_calls"  # save the visitor audio of answered calls as WAV
 RECORDINGS_DIR: Final = "doorentry_recordings"
+# Minutes between two images of every door station (each one is a short call: its screen lights up);
+# 0 = only after rings and live views.
+CONF_IMAGE_INTERVAL: Final = "image_interval"
+DEFAULT_IMAGE_INTERVAL: Final = 60
+# Only between these times (local, "HH:MM:SS"); the door stations are left alone at night
+CONF_IMAGE_FROM: Final = "image_from"
+CONF_IMAGE_UNTIL: Final = "image_until"
+DEFAULT_IMAGE_FROM: Final = "07:00:00"
+DEFAULT_IMAGE_UNTIL: Final = "22:00:00"
 
 # Single door station: dev=2, P=0 → DEVADDR 20, door lock *8*19*20## (verified)
 DEFAULT_DEVADDR: Final = "20"

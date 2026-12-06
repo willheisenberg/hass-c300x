@@ -69,7 +69,10 @@
           "talk_gain": "Gain du haut-parleur",
           "names": "Noms",
           "record_calls": "Enregistrer les appels décrochés",
-          "ring_locks": "Serrures après sonnerie uniquement"
+          "ring_locks": "Serrures après sonnerie uniquement",
+          "image_interval": "Actualisation de l'image",
+          "image_from": "Actualisation à partir de",
+          "image_until": "Actualisation jusqu'à"
         },
         "data_description": {
           "devaddr": "Adresses des platines avec caméra, séparées par des virgules (une entité caméra chacune), la principale en premier : c'est elle qui sert pour le haut-parleur et le bouton d'actualisation de l'image. 20 pour une seule platine ; une sonnerie indique l'adresse de sa platine dans l'événement sonnette.",
@@ -78,7 +81,10 @@
           "talk_gain": "Amplification des messages diffusés sur le haut-parleur de la platine.",
           "names": "Facultatif, par exemple 21=Porte d'entrée, 230=Portail 1. Le numéro est l'adresse bus indiquée dans l'attribut address des événements sonnette et porte (platine qui sonne, serrure ouverte) ; le nom apparaît dans l'attribut name.",
           "record_calls": "Enregistre ce que dit le visiteur pendant un appel décroché depuis Home Assistant, en fichier WAV dans le dossier doorentry_recordings de la configuration. Désactivé par défaut : enregistrer des personnes peut nécessiter leur accord.",
-          "ring_locks": "Facultatif, séparées par des virgules : serrures d'une platine qui ne s'ouvrent que pendant qu'elle sonne ou pendant l'appel, par exemple le portillon d'un portail (même adresse que la platine). Leurs boutons sont indisponibles le reste du temps."
+          "ring_locks": "Facultatif, séparées par des virgules : serrures d'une platine qui ne s'ouvrent que pendant qu'elle sonne ou pendant l'appel, par exemple le portillon d'un portail (même adresse que la platine). Leurs boutons sont indisponibles le reste du temps.",
+          "image_interval": "Minutes entre deux nouvelles images de chaque platine de rue (chacune est un court appel : l'écran de la platine s'allume). 0 = seulement après une sonnerie ou une vue en direct. Les dernières images sont conservées au redémarrage.",
+          "image_from": "Pas avant cette heure.",
+          "image_until": "Pas après cette heure, pour que les platines restent éteintes la nuit. Si elle précède l'heure de début, la période passe minuit."
         }
       }
     },

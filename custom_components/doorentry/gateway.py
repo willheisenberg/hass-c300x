@@ -24,7 +24,7 @@ from .const import RING_TIMEOUT
 from .early import EarlyVideo
 from .media import JpegDecoder, PcmSource
 from .openwebnet import DoorEvent, OpenWebNetMonitor
-from .sip import TARGET_USERS, SipBusy, SipConnection, SipError, SipNotFound, open_connection, send_frames
+from .sip import TARGET_USERS, SipBusy, SipConnection, SipError, SipNotFound, open_connection
 from .speex import write_wav
 
 _LOGGER = logging.getLogger(__name__)
@@ -34,6 +34,8 @@ _LOGGER = logging.getLogger(__name__)
 CALL_LINGER = 5.0
 TALK_DELAY = 1.5
 MAX_CALL_DURATION = 180.0
+# Gateway not connected and registered within this time (≈ 0.4 s normally): go through the cloud
+LOCAL_TIMEOUT = 2.0
 # How long a cloud ring waits for the bus frame (with the door station address) before firing alone
 RING_MERGE = 1.0
 # An indoor unit frame *8*19*4<unit>## waits this long for the lock frame that follows it (~150 ms live)
@@ -47,6 +49,16 @@ RECORD_GAIN_DB = 24.0
 STATION_WAIT = 1.0
 # 4<unit> = an indoor unit, 4 alone = the gateway (opened from the app)
 INDOOR_UNIT = re.compile(r"^4(\d{3})?$")
+
+
+@dataclasses.dataclass(frozen=True)
+class LiveCall:
+    """What the live view (``rtsp.LiveSource``) gets of a door station call."""
+
+    audio_pt: int | None
+    ended: asyncio.Event
+    add_video_listener: Callable[[Callable[[bytes], None]], Callable[[], None]]
+    add_audio_listener: Callable[[Callable[[bytes], None]], Callable[[], None]]
 
 
 class DoorGateway:
@@ -101,6 +113,7 @@ class DoorGateway:
         self._watchdog: asyncio.Task | None = None
         self.last_image: bytes | None = None  # of any station
         self.images: dict[str, bytes] = {}  # last image of each station
+        self._image_listeners: list[Callable[[str, bytes], None]] = []
         self._ring_station: str | None = None  # the station of the ringing call, once the bus named it
         self._call_listeners: list[Callable[[], None]] = []
         # Video while the door station rings (cloud early media): call id, receiver, decoder
@@ -232,6 +245,7 @@ class DoorGateway:
             _LOGGER.warning("Cloud ring from %s not confirmed by the bus, ignored", call.caller)
             self._unconfirmed = call.call_id
             await self._stop_early(call.call_id)
+            self._notify()
             return
         self._ring(event)
 
@@ -243,6 +257,7 @@ class DoorGateway:
     def _on_cloud_ring_end(self, call_id: str, reason: str) -> None:
         if self._ring_call and self._ring_call.call_id == call_id:
             self._ring_call = None
+            self._notify()  # nothing to answer any more
         if self._answered == call_id:
             self._answered = None
             if self._answered_watchdog and self._answered_watchdog is not asyncio.current_task():
@@ -331,7 +346,7 @@ class DoorGateway:
         await decoder.stop()
         await self._save_recording(_call_id)
         if decoder.latest:
-            self.last_image = self.images[self.early_station] = decoder.latest
+            self._set_image(self.early_station, decoder.latest)
         self._ring_station = None
         self._notify()
 
@@ -346,6 +361,18 @@ class DoorGateway:
     def answered(self) -> bool:
         """We picked up the doorbell call (cloud)."""
         return self._answered is not None
+
+    @property
+    def can_answer(self) -> bool:
+        """A doorbell call rings that we may pick up (confirmed by the bus, or the bus is down)."""
+        call = self._ring_call
+        return (self.cloud is not None and call is not None and call.call_id in self.cloud.ringing
+                and call.call_id != self._unconfirmed and self._ring_started is not None)
+
+    @property
+    def can_hang_up(self) -> bool:
+        """Something to end: the answered call, the ringing one (declined), or our own call."""
+        return self.answered or self.can_answer or self.in_call
 
     @property
     def call_active(self) -> bool:
@@ -419,15 +446,57 @@ class DoorGateway:
     def _target_users(self) -> list[str]:
         return [self.target_user, *(u for u in TARGET_USERS if u != self.target_user)]
 
-    async def _send_frames(self, frames: list[str]) -> None:
-        for user in self._target_users():
+    async def _open(self, user: str, via_cloud: bool = False) -> tuple[SipConnection, bool]:
+        """Connection to the gateway: direct, or through the cloud proxy when the gateway cannot be
+        reached (the gateway itself is online, but not from here). Returns (connection, via cloud).
+
+        While the bus connection is down the cloud is tried first, without waiting for the gateway.
+        """
+        if self.cloud is None:
+            return await self._open_local(user), False
+        local_error: BaseException | None = None
+        bus_down = not self.monitor.connected
+        if not via_cloud and not bus_down:
             try:
-                await send_frames(self.host, self.gateway_id, self.sip_account, self._ssl, frames, user)
+                return await self._open_local(user), False
+            except (OSError, TimeoutError, ssl.SSLError, SipError) as err:
+                _LOGGER.debug("Gateway %s not reachable (%r), going through the cloud", self.host, err)
+                local_error = err
+        elif bus_down and not via_cloud:
+            _LOGGER.debug("Bus connection down, going through the cloud")
+        try:
+            return await self.cloud.open_connection(user), True
+        except (OSError, TimeoutError, ssl.SSLError, SipError) as err:
+            _LOGGER.debug("Cloud connection failed: %r", err)
+            if local_error is not None:
+                raise local_error from err
+            if via_cloud:
+                raise
+        return await self._open_local(user), False  # the bus is down, the cloud too: last try
+
+    async def _open_local(self, user: str) -> SipConnection:
+        return await asyncio.wait_for(open_connection(
+            self.host, self.gateway_id, self.sip_account, self._ssl, user, timeout=LOCAL_TIMEOUT,
+        ), LOCAL_TIMEOUT)
+
+    async def _send_frames(self, frames: list[str]) -> None:
+        via_cloud = False
+        for user in self._target_users():
+            conn, via_cloud = await self._open(user, via_cloud)
+            try:
+                for i, frame in enumerate(frames):
+                    if i:
+                        await asyncio.sleep(0.1)
+                    await conn.message(frame)
             except SipNotFound:
                 # 404 comes on the first MESSAGE, before anything was executed: safe to resend
                 _LOGGER.debug("Gateway does not know sip:%s, trying the next user", user)
                 continue
+            finally:
+                await conn.close()
             self.target_user = user
+            if via_cloud:
+                _LOGGER.debug("Sent %s through the cloud", frames)
             return
         raise SipError("The gateway refused every target user (404)")
 
@@ -489,8 +558,9 @@ class DoorGateway:
 
     async def _start_call(self, station: str) -> None:
         users = self._target_users()
+        via_cloud = False
         for user in users:
-            conn = await open_connection(self.host, self.gateway_id, self.sip_account, self._ssl, user)
+            conn, via_cloud = await self._open(user, via_cloud)
             call = DoorCall(conn, station)
             try:
                 await call.start()
@@ -510,7 +580,7 @@ class DoorGateway:
         call.add_video_listener(decoder.feed)
         self._conn, self._call, self._decoder = conn, call, decoder
         self._watchdog = asyncio.create_task(self._watch(call, decoder, conn))
-        _LOGGER.debug("Call to door station %s established", station)
+        _LOGGER.debug("Call to door station %s established%s", station, " through the cloud" if via_cloud else "")
         self._notify()
 
     async def _watch(self, call: DoorCall, decoder: JpegDecoder, conn: SipConnection) -> None:
@@ -532,7 +602,7 @@ class DoorGateway:
         await decoder.stop()
         await conn.close()
         if decoder.latest:
-            self.last_image = self.images[call.devaddr] = decoder.latest
+            self._set_image(call.devaddr, decoder.latest)
         if self._call is call:
             self._call = self._decoder = self._conn = None
         self._notify()
@@ -575,6 +645,34 @@ class DoorGateway:
             return self._early[2]
         return None
 
+    def _set_image(self, station: str, image: bytes) -> None:
+        self.last_image = self.images[station] = image
+        for listener in list(self._image_listeners):
+            listener(station, image)
+
+    def add_image_listener(self, listener: Callable[[str, bytes], None]) -> Callable[[], None]:
+        """Called with (station, JPEG) when a call ends with a new image of that station."""
+        self._image_listeners.append(listener)
+        return lambda: self._image_listeners.remove(listener)
+
+    @property
+    def busy(self) -> bool:
+        """It rings, or a call is up: not the time to call a door station for an image."""
+        return self._ring_started is not None or self._ring_call is not None or self.call_active or self.early_video
+
+    async def refresh_images(self) -> None:
+        """New image of every door station, one after the other. Skipped while it rings or talks."""
+        for station in self.stations:
+            if self.busy:
+                _LOGGER.debug("Image refresh skipped: busy")
+                return
+            try:
+                await self.snapshot(station=station)
+            except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
+                _LOGGER.debug("Image refresh of door station %s failed: %r", station, err)
+            if not self._users:  # nobody started watching meanwhile: do not let the call linger
+                await self.hangup()
+
     def current_image(self, station: str | None = None) -> bytes | None:
         decoder = self._live_decoder(station)
         if decoder and decoder.latest:
@@ -600,6 +698,21 @@ class DoorGateway:
             except TimeoutError:
                 return None
         return decoder.latest if live() else None
+
+    @contextlib.asynccontextmanager
+    async def live(self, station: str | None = None) -> AsyncIterator[LiveCall]:
+        """A door station call for the live view (video and sound).
+
+        The ringing / answered doorbell call if it is this station's, else our own call (which
+        turns the station camera on). ``LiveCall.ended`` is set when that call ends.
+        """
+        station = station or self.devaddr
+        if self._early and self.early_station == station:
+            early = self._early[1]
+            yield LiveCall(early.audio_pt, early.ended, early.video.add_listener, early.add_audio_listener)
+            return
+        async with self.session(station) as call:
+            yield LiveCall(call.audio_pt, call.ended, call.add_video_listener, call.add_audio_listener)
 
     async def snapshot(self, timeout: float = 15, station: str | None = None) -> bytes | None:
         """Fresh image: the ringing call's video if any, else calls the door station."""

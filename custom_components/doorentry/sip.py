@@ -112,6 +112,9 @@ class SipMessage:
 class SipConnection:
     """One TLS connection registered on the gateway."""
 
+    # The media comes from a relay that learns our address from what we send (cloud, see call.py)
+    media_relay = False
+
     def __init__(
         self, host: str, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext,
         target_user: str = TARGET_USER,
@@ -258,12 +261,20 @@ class SipConnection:
         if not 200 <= resp.status < 300:
             raise SipError(f"REGISTER refused: {resp.first_line}")
 
+    def take_challenge(self, response: SipMessage) -> bool:
+        """Store a Digest challenge (401/407) for the next requests. The gateway never sends one."""
+        return False
+
     async def message(self, body: str) -> None:
-        await self.send(self.build_request(
-            "MESSAGE", self.target, call_id=str(uuid.uuid4()), from_tag=_tag(),
-            extra=["Content-Type: text/plain"], body=body,
-        ))
-        resp = await self.wait_response("MESSAGE", 5)
+        call_id, from_tag = str(uuid.uuid4()), _tag()
+        for _attempt in range(2):
+            await self.send(self.build_request(
+                "MESSAGE", self.target, call_id=call_id, from_tag=from_tag,
+                extra=["Content-Type: text/plain"], body=body,
+            ))
+            resp = await self.wait_response("MESSAGE", 5)
+            if resp.status not in (401, 407) or not self.take_challenge(resp):
+                break
         if resp.status == 404:
             raise SipNotFound(f"MESSAGE refused: {resp.first_line}")
         if not 200 <= resp.status < 300:
@@ -272,10 +283,11 @@ class SipConnection:
 
 async def open_connection(
     host: str, gateway_id: str, sip_account: str, ssl_context: ssl.SSLContext, target_user: str = TARGET_USER,
+    timeout: float = 10,
 ) -> SipConnection:
     """Connect and register."""
     conn = SipConnection(host, gateway_id, sip_account, ssl_context, target_user)
-    await conn.connect()
+    await conn.connect(timeout)
     try:
         await conn.register()
     except BaseException:
