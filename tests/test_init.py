@@ -86,6 +86,61 @@ async def test_setup_and_ring(hass: HomeAssistant, config_entry, mock_gateway) -
     assert config_entry.state is ConfigEntryState.NOT_LOADED
 
 
+async def test_late_station_frame_never_reports_a_wrong_station(
+    hass: HomeAssistant, certificate, mock_gateway,
+) -> None:
+    """Seen at a gate: the station frame came 1.4 s and 6 s after the ring frame (which always names
+    21). The ring goes out without an address, then a "station" event names the right one."""
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 21, 22", "ring_locks": "21, 22"})
+    await _setup(hass, entry)
+    gateway = entry.runtime_data
+    monitor = gateway.monitor
+    monitor._set_connected(True)
+    await hass.async_block_till_done()
+    doorbell = _entity(hass, "event", "doorbell")
+    ringing = _entity(hass, "binary_sensor", "ringing")
+    gate1 = _entity(hass, "button", "lock_21")
+
+    for listener in list(monitor._listeners):
+        listener(DoorEvent("ring", "21", "*8*1#1#4#21*137##"))
+    await asyncio.sleep(0.05)  # past STATION_WAIT
+    await hass.async_block_till_done()
+    state = hass.states.get(doorbell)
+    assert state.attributes["event_type"] == "ring" and state.attributes["address"] is None
+    assert hass.states.get(ringing).state == STATE_ON
+    assert gateway.active_station is None
+    assert hass.states.get(gate1).state == STATE_UNAVAILABLE  # not Tor 1's door on a guess
+
+    for listener in list(monitor._listeners):
+        listener(DoorEvent("ring_station", "22", "*8*9#1#4*22##"))
+    await hass.async_block_till_done()
+    state = hass.states.get(doorbell)
+    assert state.attributes["event_type"] == "station" and state.attributes["address"] == "22"
+    assert gateway.active_station == "22"
+    assert hass.states.get(gate1).state == STATE_UNAVAILABLE
+    assert hass.states.get(_entity(hass, "button", "lock_22")).state != STATE_UNAVAILABLE
+
+    for listener in list(monitor._listeners):  # a second station frame does not fire again
+        listener(DoorEvent("ring_station", "22", "*8*9#1#4*22##"))
+    await hass.async_block_till_done()
+    assert hass.states.get(doorbell).last_changed == state.last_changed
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_single_station_keeps_the_ring_frame_address(hass: HomeAssistant, config_entry, mock_gateway) -> None:
+    """One door station and no station frames: the ring frame's address is the station."""
+    await _setup(hass, config_entry)
+    monitor = config_entry.runtime_data.monitor
+    monitor._set_connected(True)
+    for listener in list(monitor._listeners):
+        listener(DoorEvent("ring", "20", "*8*1#1#4#20*137##"))
+    await asyncio.sleep(0.05)
+    await hass.async_block_till_done()
+    assert hass.states.get(_entity(hass, "event", "doorbell")).attributes["address"] == "20"
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+
+
 async def test_gateway_unreachable_starts_through_the_cloud(hass: HomeAssistant, config_entry, mock_gateway) -> None:
     """The gateway is often off the Wi-Fi for a while: start anyway, the cloud stands in."""
     mock_gateway.side_effect = OSError("unreachable")
@@ -905,7 +960,8 @@ async def test_image_refresh_calls_every_station_but_not_while_it_rings(
     gateway = entry.runtime_data
     called: list[str] = []
 
-    async def snapshot(timeout: float = 15, station: str | None = None) -> bytes:
+    async def snapshot(timeout: float = 15, station: str | None = None, quiet: bool = False) -> bytes:
+        assert quiet  # not shown as a call (history, hang-up button, camera state)
         called.append(station)
         if station == "21":
             raise TimeoutError  # one station not answering does not stop the others
@@ -919,6 +975,20 @@ async def test_image_refresh_calls_every_station_but_not_while_it_rings(
         await gateway.refresh_images()
         assert called == []
         gateway._ring_started = None
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_ringing_video_shows_after_a_quiet_refresh(hass: HomeAssistant, certificate, mock_gateway) -> None:
+    """Seen on 2026-12-07: after the hourly refresh, the ringing station's camera never streamed."""
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 21"})
+    await _setup(hass, entry)
+    gateway = entry.runtime_data
+    gateway._quiet_call = True  # left over from the image refresh
+    gateway._early = ("ring", object(), object())
+    gateway._ring_station = "21"
+    assert gateway.station_video_active("21") and not gateway.station_video_active("210")
+    gateway._early = None
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 

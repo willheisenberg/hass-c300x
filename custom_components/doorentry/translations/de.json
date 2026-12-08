@@ -131,7 +131,8 @@
         "state_attributes": {
           "event_type": {
             "state": {
-              "ring": "Klingeln"
+              "ring": "Klingeln",
+              "station": "Station erkannt"
             }
           }
         }

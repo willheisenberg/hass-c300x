@@ -18,7 +18,7 @@ async def async_setup_entry(
 
 
 class _MonitorEvent(MonitorEntity, EventEntity):
-    _kind = ""
+    _kinds: dict[str, str] = {}  # gateway event kind → event type
 
     def __init__(self, entry: DoorEntryConfigEntry, key: str) -> None:
         super().__init__(entry, key)
@@ -36,18 +36,22 @@ class _MonitorEvent(MonitorEntity, EventEntity):
 
     @callback
     def _on_event(self, event: DoorEvent) -> None:
-        if event.kind == self._kind:
-            self._trigger_event(self.event_types[0], self._attributes(event))
+        if event.kind in self._kinds:
+            self._trigger_event(self._kinds[event.kind], self._attributes(event))
             self.async_write_ha_state()
 
 
 class DoorbellEvent(_MonitorEvent):
-    """*8*1#1#4#<address>*10## : someone rings at the door station."""
+    """Someone rings: ``ring`` with the door station's address.
+
+    The bus names the station in a frame that follows the ring frame, up to seconds later. When it
+    comes too late, ``ring`` has no address and ``station`` follows with it.
+    """
 
     _attr_device_class = EventDeviceClass.DOORBELL
-    _attr_event_types = ["ring"]
+    _attr_event_types = ["ring", "station"]
     _attr_translation_key = "doorbell"
-    _kind = "ring"
+    _kinds = {"ring": "ring", "ring_station": "station"}
 
     def __init__(self, entry: DoorEntryConfigEntry) -> None:
         super().__init__(entry, "doorbell")
@@ -62,7 +66,7 @@ class DoorOpenedEvent(_MonitorEvent):
 
     _attr_event_types = ["opened"]
     _attr_translation_key = "door"
-    _kind = "door_open"
+    _kinds = {"door_open": "opened"}
 
     def __init__(self, entry: DoorEntryConfigEntry) -> None:
         super().__init__(entry, "door_opened")

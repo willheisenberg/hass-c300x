@@ -45,8 +45,9 @@ DOOR_MERGE = 1.0
 ANSWERED_GRACE = 15.0
 # The door station microphone comes in very quietly (RMS ~1% of full scale): amplify recordings
 RECORD_GAIN_DB = 24.0
-# The bus ring frame waits this long for the frame naming the door station (*8*9#1#4*<station>##)
-STATION_WAIT = 1.0
+# The bus ring frame waits this long for the frame naming the door station (*8*9#1#4*<station>##).
+# Seen 0.3 s to 6 s after the ring frame: a later one comes as a separate "ring_station" event.
+STATION_WAIT = 2.0
 # 4<unit> = an indoor unit, 4 alone = the gateway (opened from the app)
 INDOOR_UNIT = re.compile(r"^4(\d{3})?$")
 
@@ -115,6 +116,8 @@ class DoorGateway:
         self.images: dict[str, bytes] = {}  # last image of each station
         self._image_listeners: list[Callable[[str, bytes], None]] = []
         self._ring_station: str | None = None  # the station of the ringing call, once the bus named it
+        self._station_frames = False  # the bus names the ringing station (*8*9#1#4*<station>##)
+        self._quiet_call = False  # the current call only refreshes images: not shown as a call
         self._call_listeners: list[Callable[[], None]] = []
         # Video while the door station rings (cloud early media): call id, receiver, decoder
         self._early: tuple[str, EarlyVideo, JpegDecoder] | None = None
@@ -166,8 +169,14 @@ class DoorGateway:
         if event.kind == "ring":
             self._hold_ring(event)
         elif event.kind == "ring_station":
+            self._station_frames = True
             if held := self._take_held_ring():
                 self._ring(dataclasses.replace(held, address=event.address))
+            elif self._ring_started is not None and self._ring_station is None:
+                # late: the ring event went out without its station, name it now
+                self._ring_station = event.address
+                self._dispatch(event)
+                self._notify()
         elif event.kind == "ring_end":
             self._flush_held_ring()
             self._ring_end(event)
@@ -189,7 +198,7 @@ class DoorGateway:
         self._dispatch(event)
 
     def _hold_ring(self, event: DoorEvent) -> None:
-        """Wait for the frame naming the door station, fire with the ring frame's address without it."""
+        """Wait for the frame naming the door station (see _flush_held_ring without it)."""
         self._cancel_pending_ring()
         self._unconfirmed = None  # a late cloud INVITE check must not block a real ring
         if self._held_ring:
@@ -207,6 +216,10 @@ class DoorGateway:
 
     def _flush_held_ring(self) -> None:
         if event := self._take_held_ring():
+            if self._station_frames or len(self.stations) > 1:
+                # the ring frame always names the same station (21 on a gate installation): not a
+                # guess worth reporting, the station frame names it when it comes
+                event = dataclasses.replace(event, address=None)
             self._ring(event)
 
     def _take_pending_door(self) -> DoorEvent | None:
@@ -372,12 +385,19 @@ class DoorGateway:
     @property
     def can_hang_up(self) -> bool:
         """Something to end: the answered call, the ringing one (declined), or our own call."""
-        return self.answered or self.can_answer or self.in_call
+        return self.answered or self.can_answer or self.shown_call
 
     @property
     def call_active(self) -> bool:
-        """A call with the door station is up: ours (live view, speaker) or the answered doorbell call."""
-        return self.in_call or self.answered
+        """A call with the door station is up: ours (live view, speaker) or the answered doorbell call.
+
+        The periodic image refresh is left out: it is not something the user did or can act on.
+        """
+        return self.shown_call or self.answered
+
+    @property
+    def shown_call(self) -> bool:
+        return self.in_call and not self._quiet_call
 
     async def answer(self) -> None:
         """Pick up the ringing doorbell call. The other devices stop ringing."""
@@ -527,10 +547,10 @@ class DoorGateway:
     @property
     def call_station(self) -> str | None:
         """Station of our own call, if one is up."""
-        return self._call.devaddr if self.in_call else None
+        return self._call.devaddr if self.shown_call else None
 
     @contextlib.asynccontextmanager
-    async def session(self, station: str | None = None) -> AsyncIterator[DoorCall]:
+    async def session(self, station: str | None = None, quiet: bool = False) -> AsyncIterator[DoorCall]:
         """Use the call to the door station (the main one by default), starting it if needed.
 
         An idle call to another station (lingering) is ended first. Raises :class:`~.sip.SipBusy`
@@ -546,7 +566,11 @@ class DoorGateway:
                     raise SipBusy(f"In use by door station {self._call.devaddr}")
                 await self._end_call_locked()
             if not self.in_call:
+                self._quiet_call = quiet
                 await self._start_call(station)
+            elif self._quiet_call and not quiet:  # someone opens the live view during a refresh
+                self._quiet_call = False
+                self._notify()
             self._users += 1
             call = self._call
         try:
@@ -605,6 +629,7 @@ class DoorGateway:
             self._set_image(call.devaddr, decoder.latest)
         if self._call is call:
             self._call = self._decoder = self._conn = None
+            self._quiet_call = False
         self._notify()
 
     async def _hangup_after(self, delay: float) -> None:
@@ -635,7 +660,10 @@ class DoorGateway:
         return self.in_call or self.early_video
 
     def station_video_active(self, station: str) -> bool:
-        return self._live_decoder(station) is not None
+        """Live video of that station (not our quiet image refresh call; the ringing call's always)."""
+        if self._decoder and self.in_call and station == self._call.devaddr:
+            return not self._quiet_call
+        return self._early is not None and station == self.early_station
 
     def _live_decoder(self, station: str | None = None) -> JpegDecoder | None:
         """Decoder of the live video (of ``station``, or of any station when None)."""
@@ -658,7 +686,8 @@ class DoorGateway:
     @property
     def busy(self) -> bool:
         """It rings, or a call is up: not the time to call a door station for an image."""
-        return self._ring_started is not None or self._ring_call is not None or self.call_active or self.early_video
+        return (self._ring_started is not None or self._ring_call is not None or self.in_call or self.answered
+                or self.early_video)
 
     async def refresh_images(self) -> None:
         """New image of every door station, one after the other. Skipped while it rings or talks."""
@@ -667,7 +696,7 @@ class DoorGateway:
                 _LOGGER.debug("Image refresh skipped: busy")
                 return
             try:
-                await self.snapshot(station=station)
+                await self.snapshot(station=station, quiet=True)
             except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
                 _LOGGER.debug("Image refresh of door station %s failed: %r", station, err)
             if not self._users:  # nobody started watching meanwhile: do not let the call linger
@@ -714,12 +743,12 @@ class DoorGateway:
         async with self.session(station) as call:
             yield LiveCall(call.audio_pt, call.ended, call.add_video_listener, call.add_audio_listener)
 
-    async def snapshot(self, timeout: float = 15, station: str | None = None) -> bytes | None:
-        """Fresh image: the ringing call's video if any, else calls the door station."""
+    async def snapshot(self, timeout: float = 15, station: str | None = None, quiet: bool = False) -> bytes | None:
+        """Fresh image: the ringing call's video if any, else calls the door station (``quiet``: see session)."""
         if self.early_video and station in (None, self.early_station):
             return self.current_image() if self._early[2].latest else await self.next_image(timeout)
         station = station or self.devaddr
-        async with self.session(station):
+        async with self.session(station, quiet):
             if self._decoder and self._decoder.latest:
                 return self._decoder.latest
             return await self.next_image(timeout, station)

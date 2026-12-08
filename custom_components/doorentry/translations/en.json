@@ -131,7 +131,8 @@
         "state_attributes": {
           "event_type": {
             "state": {
-              "ring": "Ring"
+              "ring": "Ring",
+              "station": "Door station identified"
             }
           }
         }

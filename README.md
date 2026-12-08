@@ -20,7 +20,7 @@ During setup, the BTicino cloud provides the gateway's OpenWebNet password and S
 
 | Entity | Description |
 |---|---|
-| `event` Doorbell | Someone rings. Attributes `address` (door station) and `name` (see *Names*) |
+| `event` Doorbell | `ring`: someone rings. Attributes `address` (door station) and `name` (see *Names*). With several door stations the bus names the station up to seconds after the ring: if it is not known within 2 s, `ring` comes without an address and `station` follows with it |
 | `event` Door | A lock was opened, from the app, an indoor unit or Home Assistant. Attributes `address`, `name` and `source` (`4` = the app, `4xxx` = an indoor unit) |
 | `binary_sensor` Ringing | On while a door station rings |
 | `binary_sensor` Call in progress | Diagnostic: Home Assistant is in a call with a door station |
@@ -64,6 +64,9 @@ automation:
     triggers:
       - trigger: state
         entity_id: event.classe_300x_doorbell
+        not_from: [unavailable, unknown]  # not the old event again after a lost bus connection
+    conditions:  # once per ring, when the door station is known
+      - "{{ trigger.to_state.attributes.address is not none }}"
     actions:
       - delay: 3   # the first images arrive about 2 s after the ring
       - action: camera.snapshot
@@ -83,6 +86,9 @@ automation:
     triggers:
       - trigger: state
         entity_id: event.classe_300x_doorbell
+        not_from: [unavailable, unknown]  # not the old event again after a lost bus connection
+    conditions:  # not again for the "station" event of the same ring
+      - "{{ trigger.to_state.attributes.event_type == 'ring' }}"
     actions:
       - action: button.press
         target:
