@@ -15,7 +15,7 @@ import logging
 import re
 import ssl
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 from .call import DoorCall
@@ -25,7 +25,7 @@ from .early import EarlyVideo
 from .media import JpegDecoder, PcmSource
 from .openwebnet import DoorEvent, OpenWebNetMonitor
 from .sip import TARGET_USERS, SipBusy, SipConnection, SipError, SipNotFound, open_connection
-from .speex import write_wav
+from .speex import SpeexEncoder, write_wav
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,6 +60,11 @@ class LiveCall:
     ended: asyncio.Event
     add_video_listener: Callable[[Callable[[bytes], None]], Callable[[], None]]
     add_audio_listener: Callable[[Callable[[bytes], None]], Callable[[], None]]
+    _talk: Callable[[AsyncIterator[bytes]], Awaitable[None]]
+
+    async def talk(self, frames: AsyncIterator[bytes]) -> None:
+        """Send 20 ms frames of 8 kHz PCM to the door station speaker."""
+        await self._talk(frames)
 
 
 class DoorGateway:
@@ -397,7 +402,8 @@ class DoorGateway:
 
     @property
     def shown_call(self) -> bool:
-        return self.in_call and not self._quiet_call
+        # not while it only lingers after its last user (live view closed): nothing to hang up
+        return self.in_call and not self._quiet_call and self._users > 0
 
     async def answer(self) -> None:
         """Pick up the ringing doorbell call. The other devices stop ringing."""
@@ -573,12 +579,15 @@ class DoorGateway:
                 self._notify()
             self._users += 1
             call = self._call
+            if self._users == 1:
+                self._notify()  # shown again (a lingering call taken up)
         try:
             yield call
         finally:
             self._users -= 1
             if self._users == 0 and not call.ended.is_set():
                 self._linger = asyncio.create_task(self._hangup_after(CALL_LINGER))
+                self._notify()
 
     async def _start_call(self, station: str) -> None:
         users = self._target_users()
@@ -729,19 +738,40 @@ class DoorGateway:
         return decoder.latest if live() else None
 
     @contextlib.asynccontextmanager
-    async def live(self, station: str | None = None) -> AsyncIterator[LiveCall]:
-        """A door station call for the live view (video and sound).
+    async def live(self, station: str | None = None, join_only: bool = False) -> AsyncIterator[LiveCall]:
+        """A door station call for the live view (video, sound, and the user's microphone).
 
         The ringing / answered doorbell call if it is this station's, else our own call (which
-        turns the station camera on). ``LiveCall.ended`` is set when that call ends.
+        turns the station camera on). ``LiveCall.ended`` is set when that call ends. With
+        ``join_only``, :class:`~.sip.SipBusy` instead of calling the station.
         """
         station = station or self.devaddr
         if self._early and self.early_station == station:
             early = self._early[1]
-            yield LiveCall(early.audio_pt, early.ended, early.video.add_listener, early.add_audio_listener)
+            yield LiveCall(early.audio_pt, early.ended, early.video.add_listener, early.add_audio_listener,
+                           lambda frames: self._talk_doorbell(early, frames))
             return
+        if join_only and not (self.in_call and self._call.devaddr == station and not self._quiet_call):
+            raise SipBusy(f"No live view of door station {station} to join")
         async with self.session(station) as call:
-            yield LiveCall(call.audio_pt, call.ended, call.add_video_listener, call.add_audio_listener)
+            yield LiveCall(call.audio_pt, call.ended, call.add_video_listener, call.add_audio_listener,
+                           lambda frames: self._talk_call(call, frames))
+
+    async def _talk_doorbell(self, early: EarlyVideo, frames: AsyncIterator[bytes]) -> None:
+        if not self._answered or not self._early or self._early[1] is not early:
+            raise SipError("Answer the doorbell to talk to the visitor")
+        await self._send_speech(early.send_audio, frames)
+
+    async def _talk_call(self, call: DoorCall, frames: AsyncIterator[bytes]) -> None:
+        await self._send_speech(call.send_audio, frames)
+
+    @staticmethod
+    async def _send_speech(send: Callable, frames: AsyncIterator[bytes]) -> None:
+        encoder = SpeexEncoder()
+        try:
+            await send(frames, encoder.encode)
+        finally:
+            encoder.close()
 
     async def snapshot(self, timeout: float = 15, station: str | None = None, quiet: bool = False) -> bytes | None:
         """Fresh image: the ringing call's video if any, else calls the door station (``quiet``: see session)."""

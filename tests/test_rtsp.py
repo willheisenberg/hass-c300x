@@ -1,4 +1,4 @@
-"""RTSP live view: H264 packetizing, A-law, and a session as go2rtc runs it."""
+"""RTSP live view: H264 packetizing, A-law, and a session as go2rtc runs it (with the backchannel)."""
 from __future__ import annotations
 
 import asyncio
@@ -70,6 +70,8 @@ class FakeCall:
         self.ended = asyncio.Event()
         self.video: list = []
         self.audio: list = []
+        self.talked: list[bytes] = []
+        self.talked_10 = asyncio.Event()
         self.closed = asyncio.Event()
 
     def add_video_listener(self, listener):
@@ -79,6 +81,12 @@ class FakeCall:
     def add_audio_listener(self, listener):
         self.audio.append(listener)
         return lambda: self.audio.remove(listener)
+
+    async def talk(self, frames) -> None:
+        async for frame in frames:
+            self.talked.append(frame)
+            if len(self.talked) >= 10:
+                self.talked_10.set()
 
 
 class Client:
@@ -102,13 +110,16 @@ class Client:
         channel, length = struct.unpack("!BH", await self.reader.readexactly(3))
         return channel, await self.reader.readexactly(length)
 
+    def send(self, channel: int, packet: bytes) -> None:
+        self.writer.write(b"$" + struct.pack("!BH", channel, len(packet)) + packet)
+
 
 @pytest.fixture
 async def server():
     calls: list[FakeCall] = []
 
     @contextlib.asynccontextmanager
-    async def opener(station: str):
+    async def opener(station: str, join_only: bool = False):
         call = FakeCall()
         calls.append(call)
         try:
@@ -128,7 +139,7 @@ async def _connect(srv: RtspServer, path: str = "/secret/21") -> Client:
 
 
 async def _play(client: Client) -> None:
-    for track, channel in ((0, 0), (1, 2)):
+    for track, channel in ((0, 0), (1, 2), (2, 4)):
         status, fields, _ = await client.request(
             "SETUP", f"{client.url}/track{track}", Transport=f"RTP/AVP/TCP;unicast;interleaved={channel}-{channel + 1}")
         assert status == "RTSP/1.0 200 OK"
@@ -147,7 +158,7 @@ async def test_describe_offers_video_audio_and_the_backchannel(server) -> None:
     media = sdp.split("m=")[1:]
     assert media[0].startswith("video") and "H264/90000" in media[0] and "a=recvonly" in media[0]
     assert "PCMA/8000" in media[1] and "a=recvonly" in media[1]
-    assert len(media) == 2
+    assert "PCMA/8000" in media[2] and "a=sendonly" in media[2]
     assert not calls  # the door station is only called on PLAY
     client.writer.close()
 
@@ -156,7 +167,7 @@ async def test_describe_offers_video_audio_and_the_backchannel(server) -> None:
     assert status == "RTSP/1.0 404 Not Found"
 
 
-async def test_session_streams(server) -> None:
+async def test_session_streams_and_talks_back(server) -> None:
     srv, calls = server
     client = await _connect(srv)
     await client.request("DESCRIBE")
@@ -174,6 +185,15 @@ async def test_session_streams(server) -> None:
     call.audio[0](speech)
     channel, packet = await client.packet()
     assert channel == 2 and packet[1] & 0x7F == 8 and len(packet) == 12 + 160
+
+    mic = pcm_to_alaw(_tone(160 * 10, 4000))
+    for i in range(10):
+        client.send(4, struct.pack("!BBHII", 0x80, 8, i, i * 160, 2) + mic[i * 160:(i + 1) * 160])
+    await client.writer.drain()
+    async with asyncio.timeout(2):
+        await call.talked_10.wait()
+    assert all(len(f) == 320 for f in call.talked)
+    assert 2500 < _rms(b"".join(call.talked)) < 3200  # ≈ 2828, no gain by default
 
     status, _, _ = await client.request("TEARDOWN")
     assert status == "RTSP/1.0 200 OK"
@@ -198,7 +218,7 @@ async def test_busy_door_station_answers_503(server) -> None:
     srv, _ = server
 
     @contextlib.asynccontextmanager
-    async def busy(station: str):
+    async def busy(station: str, join_only: bool = False):
         raise OSError("busy")
         yield  # pragma: no cover
 
@@ -209,3 +229,48 @@ async def test_busy_door_station_answers_503(server) -> None:
         "SETUP", f"{client.url}/track0", Transport="RTP/AVP/TCP;unicast;interleaved=0-1")
     status, _, _ = await client.request("PLAY", Session=fields["session"].split(";")[0])
     assert status == "RTSP/1.0 503 Service Unavailable"
+
+
+def test_microphone_noise_goes_out_as_silence() -> None:
+    """The door station mutes itself on any sound: faint noise must reach it as digital silence."""
+    from custom_components.doorentry.rtsp import GATE_HOLD, _Talk
+
+    talk = _Talk(FakeCall(), gain_db=0)
+    noise, speech = _tone(160, 40), _tone(160, 4000)
+    assert talk._gate(noise) == bytes(320)
+    assert talk._gate(speech) == speech
+    assert all(talk._gate(noise) == noise for _ in range(GATE_HOLD))  # no cut word endings
+    assert talk._gate(noise) == bytes(320)
+
+
+async def test_only_go2rtc_calls_the_door_station(server) -> None:
+    """Home Assistant's own stream worker (HLS, no backchannel) may only join a call that is up."""
+    srv, _ = server
+    seen: list[bool] = []
+
+    @contextlib.asynccontextmanager
+    async def opener(station: str, join_only: bool = False):
+        seen.append(join_only)
+        yield FakeCall()
+
+    srv.opener = opener
+    for describe in ({"User_Agent": "Lavf/61.7.100"}, {"User_Agent": "go2rtc/1.9.9"},
+                     {"Require": "www.onvif.org/ver20/backchannel"}):
+        client = await _connect(srv)
+        await client.request("DESCRIBE", **describe)
+        await _play(client)
+        client.writer.close()
+    assert seen == [True, False, False]
+
+
+async def test_stream_worker_leaves_with_the_last_go2rtc_viewer(server) -> None:
+    srv, _ = server
+    viewer = await _connect(srv)
+    await viewer.request("DESCRIBE", User_Agent="go2rtc/1.9.9")
+    await _play(viewer)
+    joiner = await _connect(srv)
+    await joiner.request("DESCRIBE", User_Agent="Lavf/61.7.100")
+    await _play(joiner)
+    await viewer.request("TEARDOWN")
+    async with asyncio.timeout(2):
+        assert await joiner.reader.read() == b""  # closed with it

@@ -1,9 +1,12 @@
-"""Small RTSP server: the live view of a door station.
+"""Small RTSP server: the live view of a door station, with an ONVIF audio backchannel.
 
 No Home Assistant imports.
 
 go2rtc (the WebRTC provider of Home Assistant) connects to it as a camera: it receives the station
-video (H264) and sound (G.711 A-law, decoded from Speex and amplified).
+video (H264) and sound (G.711 A-law, decoded from Speex and amplified), and sends what the user says
+into the browser microphone back on the backchannel track (A-law, ``a=sendonly``, ONVIF Streaming
+Specification 5.3). That audio goes to the door station speaker while it arrives: the station is
+half-duplex, so nothing is sent while the microphone is off.
 
 Only what go2rtc needs is implemented: OPTIONS, DESCRIBE, SETUP over TCP (interleaved), PLAY,
 GET_PARAMETER (keep-alive) and TEARDOWN, one stream per connection.
@@ -16,7 +19,7 @@ import logging
 import os
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
@@ -25,13 +28,20 @@ from .speex import SpeexDecoder, amplify, rtp_payload
 
 _LOGGER = logging.getLogger(__name__)
 
+FRAME_BYTES = 320  # 20 ms of 8 kHz s16le mono: what the door station gets
 # The door station microphone is very quiet (RMS ~1% of full scale)
 LISTEN_GAIN_DB = 24.0
 MAX_PACKET = 1400
 MAX_WRITE_BUFFER = 1 << 20
+TALK_IDLE = 0.5  # seconds without microphone packets: the user stopped talking
+# The door station mutes its microphone as soon as it gets any sound, even the faint noise of an
+# open browser microphone (field test: RMS 15-40 was enough). Below this level, before the gain, the
+# microphone sends digital silence, which leaves the station microphone on. Speech is far above it.
+GATE_RMS = 200
+GATE_HOLD = 25  # frames (0.5 s) the gate stays open after speech: no cut words
 PT_H264 = 96
 PT_PCMA = 8
-VIDEO, AUDIO = 0, 1
+VIDEO, AUDIO, BACKCHANNEL = 0, 1, 2
 SERVER = "doorentry"
 
 
@@ -84,9 +94,11 @@ class LiveSource(Protocol):
 
     def add_video_listener(self, listener: Callable[[bytes], None]) -> Callable[[], None]: ...
     def add_audio_listener(self, listener: Callable[[bytes], None]) -> Callable[[], None]: ...
+    async def talk(self, frames: AsyncIterator[bytes]) -> None: ...
 
 
-Opener = Callable[[str], AbstractAsyncContextManager[LiveSource]]
+# (station, join_only): join_only = only join a call that is already up, never call the station
+Opener = Callable[[str, bool], AbstractAsyncContextManager[LiveSource]]
 Authorizer = Callable[[str], str | None]  # request path → station, or None
 
 
@@ -167,7 +179,72 @@ def _sdp(host: str) -> str:
         f"a=control:track{VIDEO}", "a=recvonly",
         "m=audio 0 RTP/AVP 8", "a=rtpmap:8 PCMA/8000", f"a=control:track{AUDIO}", "a=recvonly",
     ]
+    lines += ["m=audio 0 RTP/AVP 8", "a=rtpmap:8 PCMA/8000", f"a=control:track{BACKCHANNEL}", "a=sendonly"]
     return "\r\n".join(lines) + "\r\n"
+
+
+class _Talk:
+    """Microphone packets → 20 ms PCM frames for the door station, while they keep coming."""
+
+    def __init__(self, source: LiveSource, gain_db: float) -> None:
+        self._source = source
+        self._gain_db = gain_db
+        self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=50)
+        self._task: asyncio.Task | None = None
+        self._pending = b""
+        self._warned = False
+        self._open_for = 0  # frames the noise gate stays open
+        self.packets = 0
+
+    def feed(self, packet: bytes) -> None:
+        parsed = rtp_payload(packet)
+        if parsed is None or not parsed[1] or packet[1] & 0x7F != PT_PCMA:
+            return
+        self.packets += 1
+        self._pending += alaw_to_pcm(parsed[1])
+        while len(self._pending) >= FRAME_BYTES:
+            frame, self._pending = self._pending[:FRAME_BYTES], self._pending[FRAME_BYTES:]
+            frame = self._gate(frame)
+            if self._gain_db:
+                frame = amplify(frame, self._gain_db)
+            with contextlib.suppress(asyncio.QueueFull):  # a stuck send: drop, never lag behind
+                self._queue.put_nowait(frame)
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+
+    def _gate(self, frame: bytes) -> bytes:
+        samples = struct.unpack(f"<{len(frame) // 2}h", frame)
+        if sum(x * x for x in samples) >= GATE_RMS * GATE_RMS * len(samples):
+            self._open_for = GATE_HOLD
+        elif self._open_for:
+            self._open_for -= 1
+        else:
+            return bytes(len(frame))
+        return frame
+
+    async def _frames(self) -> AsyncIterator[bytes]:
+        while True:
+            try:
+                yield await asyncio.wait_for(self._queue.get(), TALK_IDLE)
+            except TimeoutError:
+                return
+
+    async def _run(self) -> None:
+        try:
+            await self._source.talk(self._frames())
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # the stream goes on without the backchannel
+            (_LOGGER.debug if self._warned else _LOGGER.warning)(
+                "Cannot send the microphone to the door station: %s", err)
+            self._warned = True
+            await asyncio.sleep(1)  # do not retry on every packet
+
+    async def close(self) -> None:
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
 
 
 class _Connection:
@@ -178,9 +255,14 @@ class _Connection:
         self._session = os.urandom(8).hex()
         self._channels: dict[int, int] = {}  # track → interleaved RTP channel
         self._station: str | None = None
+        # go2rtc (WebRTC in the browser) calls the door station. Home Assistant's own stream worker
+        # (HLS, started next to WebRTC by the camera player, no sound) only joins its call: it lives
+        # on for a while after the player closed and would call the station again after every end.
+        self._caller = False
         self._context: AbstractAsyncContextManager[LiveSource] | None = None
         self._source: LiveSource | None = None
         self._removers: list[Callable[[], object]] = []
+        self._talk: _Talk | None = None
         self._watch: asyncio.Task | None = None
 
     async def run(self) -> None:
@@ -188,8 +270,10 @@ class _Connection:
             while True:
                 first = await self._reader.readexactly(1)
                 if first == b"$":
-                    _channel, length = struct.unpack("!BH", await self._reader.readexactly(3))
-                    await self._reader.readexactly(length)  # RTCP from go2rtc: not needed
+                    channel, length = struct.unpack("!BH", await self._reader.readexactly(3))
+                    data = await self._reader.readexactly(length)
+                    if self._talk and channel == self._channels.get(BACKCHANNEL):
+                        self._talk.feed(data)
                     continue
                 head = first + await self._reader.readuntil(b"\r\n\r\n")
                 lines = head.decode(errors="replace").split("\r\n")
@@ -220,6 +304,8 @@ class _Connection:
         if method == "OPTIONS":
             self._reply(headers, extra={"Public": "OPTIONS, DESCRIBE, SETUP, PLAY, GET_PARAMETER, TEARDOWN"})
         elif method == "DESCRIBE":
+            self._caller = ("go2rtc" in headers.get("user-agent", "").lower()
+                            or "backchannel" in headers.get("require", ""))
             station = self._server.authorize(_path(url))
             if station is None:
                 self._reply(headers, "404 Not Found")
@@ -262,7 +348,7 @@ class _Connection:
         return True
 
     async def _open(self) -> None:
-        self._context = self._server.opener(self._station)
+        self._context = self._server.opener(self._station, not self._caller)
         source = await self._context.__aenter__()
         self._source = source
         t0 = time.monotonic()
@@ -295,6 +381,8 @@ class _Connection:
             audio_ts += len(pcm) // 2
 
         self._removers = [source.add_video_listener(on_video), source.add_audio_listener(on_audio)]
+        if BACKCHANNEL in self._channels:
+            self._talk = _Talk(source, self._server.talk_gain_db)
         self._watch = asyncio.create_task(self._close_when_ended(source))
 
     async def _close_when_ended(self, source: LiveSource) -> None:
@@ -312,6 +400,8 @@ class _Connection:
     async def _close(self) -> None:
         if self._watch:
             self._watch.cancel()
+        if self._talk:
+            await self._talk.close()
         for remove in self._removers:
             with contextlib.suppress(ValueError):
                 remove()
@@ -339,12 +429,15 @@ def _track(url: str) -> int | None:
 class RtspServer:
     """Listens on 127.0.0.1 only: go2rtc runs next to Home Assistant."""
 
-    def __init__(self, opener: Opener, authorize: Authorizer, listen_gain_db: float = LISTEN_GAIN_DB) -> None:
+    def __init__(self, opener: Opener, authorize: Authorizer, listen_gain_db: float = LISTEN_GAIN_DB,
+                 talk_gain_db: float = 0.0) -> None:
         self.opener = opener
         self.authorize = authorize
         self.listen_gain_db = listen_gain_db
+        self.talk_gain_db = talk_gain_db
         self._server: asyncio.Server | None = None
         self._connections: set[asyncio.Task] = set()
+        self._open: dict[asyncio.Task, _Connection] = {}
         self._starting = asyncio.Lock()
         self.port = 0
 
@@ -358,11 +451,25 @@ class RtspServer:
 
     async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
+        conn = _Connection(self, reader, writer)
         self._connections.add(task)
+        self._open[task] = conn
         try:
-            await _Connection(self, reader, writer).run()
+            await conn.run()
         finally:
             self._connections.discard(task)
+            del self._open[task]
+            if conn._caller and conn._station:
+                self._drop_joiners(conn._station)
+
+    def _drop_joiners(self, station: str) -> None:
+        """The last go2rtc viewer of a station left: Home Assistant's stream worker, which only joined
+        its call, would keep the door station called for another half minute. Close it too."""
+        if any(c._caller and c._station == station for c in self._open.values()):
+            return
+        for task, conn in self._open.items():
+            if conn._station == station and not conn._caller:
+                task.cancel()
 
     async def stop(self) -> None:
         if self._server:

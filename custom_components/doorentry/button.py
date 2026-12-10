@@ -107,6 +107,10 @@ class AnswerButton(DoorEntryEntity, ButtonEntity):
         """Only while it rings."""
         return self.gateway.can_answer
 
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None]:
+        """The ringing door station, once the bus named it (the card enables the button there only)."""
+        return {"station": self.gateway.active_station}
 
     async def async_press(self) -> None:
         try:
@@ -133,6 +137,10 @@ class HangUpButton(DoorEntryEntity, ButtonEntity):
         """Only while it rings or a call is up."""
         return self.gateway.can_hang_up
 
+    @property
+    def extra_state_attributes(self) -> dict[str, str | None]:
+        """Door station of the ringing / answered call, or of our own call."""
+        return {"station": self.gateway.active_station or self.gateway.call_station}
 
     async def async_press(self) -> None:
         try:

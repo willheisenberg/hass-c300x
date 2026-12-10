@@ -25,11 +25,11 @@ During setup, the BTicino cloud provides the gateway's OpenWebNet password and S
 | `binary_sensor` Ringing | On while a door station rings |
 | `binary_sensor` Call in progress | Diagnostic: Home Assistant is in a call with a door station |
 | `binary_sensor` Cloud connection | Diagnostic: registered to the cloud SIP server (needed to answer) |
-| `button` Answer / Hang up | Pick up the ringing call, end it (or decline it while it rings). Unavailable when there is nothing to answer or end |
+| `button` Answer / Hang up | Pick up the ringing call, end it (or decline it while it rings). Unavailable when there is nothing to answer or end; attribute `station` = the door station concerned |
 | `button` Open door / Open lock *n* | One per configured lock |
 | `button` Stair light | Only if an address is configured (untested) |
 | `button` Refresh image | Calls the main door station for a few seconds to update its image |
-| `camera` (one per door station) | Live view with sound; last image otherwise |
+| `camera` (one per door station) | Live view with sound and, from Home Assistant 2026.12, a microphone button; last image otherwise |
 | `media_player` Speaker | Plays a file, a stream or a TTS message on the door station speaker |
 
 ### Door stations and addresses
@@ -42,15 +42,25 @@ Every door station, lock and actuator has a bus address.
 
 ### When someone rings
 
-While a door station rings, its camera shows the visitor without answering: the indoor units and the phones keep ringing. **Answer** takes the call. The others stop ringing, and the speaker now talks to the visitor. **Hang up** ends the call.
+While a door station rings, its camera shows the visitor without answering: the indoor units and the phones keep ringing. **Answer** takes the call. The others stop ringing, and the speaker and the live view now talk to the visitor. **Hang up** ends the call.
 
 Some locks only open during a call with their door station, for example the pedestrian door of a gate station. Its address is the station's own. List these locks under *Locks only after a ring*. Their buttons are unavailable while that station does not ring or talk.
 
 A cloud ring that the bus does not confirm is ignored while the bus connection is up: no event, no answer, no video. The cloud INVITE alone is not authenticated.
 
-### Live view and listening
+### Live view, listening and talking
 
 Opening a camera calls its door station: the station's screen and camera light turn on. Home Assistant's go2rtc plays the video and the station sound in the browser over WebRTC. The integration serves them on `127.0.0.1` only, behind a random path. The station microphone is very quiet, so its sound is amplified (+24 dB).
+
+To talk from the live view, on Home Assistant 2026.12 or newer:
+
+1. Turn on *Settings → System → Labs → Two-way audio*.
+2. Open Home Assistant over **HTTPS**: browsers only give the microphone to secure pages. `http://localhost` also works.
+3. Open a camera and press the microphone button. What you say is played on the door station speaker. It uses the *Speaker gain* option.
+
+The door station is half-duplex: while you talk, its microphone is muted. Release the microphone button to hear the answer. While a station rings, answer first; before that, nothing is sent to the visitor.
+
+Without the labs feature, or on older versions, the live view has sound but no microphone button.
 
 Still images (dashboard cards) show the last image of each door station, kept over restarts. It is renewed after every ring and live view, and every hour from 7:00 to 22:00 (options *Image refresh*, *from*, *until*). Every refresh is a short call: the station screen lights up for a few seconds. Right after installation, or after adding a station, the missing images are fetched within a minute. The *Refresh image* button renews the main station's image at any time.
 
@@ -103,7 +113,7 @@ automation:
 
 Without answering, the message is played once the ringing is over, because a door station refuses our calls while it rings. If the visitor hung up less than 15 s ago, the message is refused rather than played to an empty door.
 
-A dashboard card per door station comes with the integration (`custom:doorentry-camera-card`, no extra installation): the last image, a **Live** button (video and sound, right in the card) and the buttons of that station. Buttons with `confirm: true` must be tapped twice.
+A dashboard card per door station comes with the integration (`custom:doorentry-camera-card`, no extra installation): the last image, a **Live** button (video, sound and the microphone button, right in the card) and the buttons of that station. Buttons with `confirm: true` must be tapped twice. *Answer* and *Hang up* are only usable in the card of the station that rings or talks.
 
 ```yaml
 type: custom:doorentry-camera-card
@@ -113,16 +123,14 @@ buttons:
   - entity: button.classe_300x_open_lock_21
     name: Door
     icon: mdi:door-sliding
-    confirm: true
   - entity: button.classe_300x_open_lock_230
     name: Whole gate
     icon: mdi:gate
-    confirm: true
   - button.classe_300x_answer
   - button.classe_300x_hang_up
 ```
 
-The live view in the card stops by itself after about 3 minutes, like every call, and when you leave the dashboard.
+The live view in the card stops when the gateway ends the call, after 60 s as in the app, and when you leave the dashboard. Tap **Live** again to go on watching.
 
 Entity IDs depend on your device and station names: check them in *Settings → Devices & services*.
 
@@ -144,7 +152,7 @@ The SIP certificate signed by the cloud is valid for about 2 years.
 
 ### Requirements
 
-- Home Assistant 2025.2 or newer, with `ffmpeg`, which is already included in Home Assistant OS and the official Docker image.
+- Home Assistant 2025.2 or newer, with `ffmpeg`, which is already included in Home Assistant OS and the official Docker image. Talking from the live view needs 2026.12 or newer (see above).
 - The Speex codec of the door station comes from the [`speex-codec`](https://pypi.org/project/speex-codec/) package, which Home Assistant installs. Wheels with libspeex built in are available for Linux (x86_64, aarch64, glibc and musl) and macOS. Nothing has to be installed by hand.
 
 ## Options
@@ -153,7 +161,7 @@ The SIP certificate signed by the cloud is valid for about 2 years.
 - **Lock addresses** (`20` by default): comma-separated list, one button per lock.
 - **Locks only after a ring**: locks that only open during a call with their door station (see above).
 - **Stair light address**: empty by default.
-- **Speaker gain** (18 dB by default): amplification of what is played on the door station speaker (messages).
+- **Speaker gain** (18 dB by default): amplification of what is played on the door station speaker (messages and the microphone).
 - **Names**: for example `21=Gate, 210=Front door, 230=Garage`. They name the cameras and the lock buttons, and appear as the `name` attribute of the events.
 - **Image refresh** (60 min by default), **from** (7:00) and **until** (22:00): minutes between two images of every door station, only within these times (across midnight if *until* is earlier). Skipped while it rings or talks. 0 = only after rings and live views.
 - **Record answered calls** (off by default): saves what the visitor says during a call answered from Home Assistant, as a WAV file in `doorentry_recordings` in the configuration folder. Recording people may require their consent: tell them, for example in the message you play.
@@ -163,7 +171,7 @@ The SIP certificate signed by the cloud is valid for about 2 years.
 - One call at a time per gateway: opening another camera ends an idle view of the previous station.
 - A door station refuses local calls while it rings (about 30 s). Without the cloud connection there is no video and no answering during that time.
 - Through the cloud, opening and calls take about 2 s longer. While the bus connection is down the cloud is used right away; otherwise the gateway is given up after 2 s.
-- Calls are limited to 3 minutes.
+- The gateway ends every call to a door station after 60 s, even while talking, like in the app.
 - Not field-tested: the stair light and SIP account creation (for installations that have none).
 
 ## Development

@@ -909,7 +909,7 @@ async def test_message_after_the_answered_call_is_refused(hass: HomeAssistant, c
 async def test_camera_stream_source_is_the_local_rtsp_server(
     hass: HomeAssistant, certificate, mock_gateway
 ) -> None:
-    """go2rtc gets video and sound from a local RTSP URL with a random path."""
+    """go2rtc gets video, sound and the microphone backchannel from a local RTSP URL with a random path."""
     entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
                             options={"devaddr": "210, 21"})
     await _setup(hass, entry)
@@ -918,6 +918,8 @@ async def test_camera_stream_source_is_the_local_rtsp_server(
     source = await camera.stream_source()
     assert re.fullmatch(r"rtsp://127\.0\.0\.1:\d+/[\w-]{20,}/21", source)
     assert (await main.stream_source()).rsplit("/", 1) == [source.rsplit("/", 1)[0], "210"]
+    if hasattr(camera, "camera_entity_capabilities"):  # Home Assistant 2026.12+
+        assert camera.camera_entity_capabilities.two_way_audio
 
     host, port = source.split("/")[2].split(":")
     reader, writer = await asyncio.open_connection(host, int(port))

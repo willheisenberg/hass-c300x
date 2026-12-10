@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Callable
 
 from .h264 import NAL_IDR, NAL_PPS, NAL_SPS, H264Depacketizer, nal_type
 from .sip import SipBusy, SipConnection, SipError, SipMessage, SipNotFound
+from .speex import SpeexEncoder
 from .srtp import SrtpContext, new_inline_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -180,6 +181,12 @@ class DoorCall:
         self._transports: list[asyncio.BaseTransport] = []
         self._rtp_ports: tuple[asyncio.BaseTransport, ...] = ()
         self._keepalive_task: asyncio.Task | None = None
+        self._silence_task: asyncio.Task | None = None
+        self._tx: SrtpContext | None = None  # our audio stream, shared by the silence and the talk
+        self._tx_ssrc = int.from_bytes(os.urandom(4), "big")
+        self._tx_seq = int.from_bytes(os.urandom(2), "big")
+        self._tx_ts = int.from_bytes(os.urandom(4), "big")
+        self._talking = 0
         self._audio_key = new_inline_key()
         self._video_key = new_inline_key()
         self._audio_dst: tuple[str, int] | None = None
@@ -223,27 +230,45 @@ class DoorCall:
         """
         if not self._audio_dst:
             raise SipError("No audio negotiated")
-        transport = self._transports[0]
-        ctx = SrtpContext(self._audio_key)
-        ssrc = int.from_bytes(os.urandom(4), "big")
-        seq = int.from_bytes(os.urandom(2), "big")
-        ts = int.from_bytes(os.urandom(4), "big")
         sent = 0
         started = time.monotonic()
-        async for pcm in pcm_frames:
-            if self.ended.is_set():
-                break
-            marker = 0x80 if sent == 0 else 0
-            header = struct.pack("!BBHII", 0x80, marker | self._audio_pt, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc)
-            # Bursts overflow the door station jitter buffer (clicks)
-            delay = started + sent * 0.02 - time.monotonic()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            transport.sendto(ctx.protect(header + encode(pcm)), self._audio_dst)
-            seq += 1
-            ts += 160
-            sent += 1
+        self._talking += 1  # the silence pauses meanwhile
+        try:
+            async for pcm in pcm_frames:
+                if self.ended.is_set():
+                    break
+                # Bursts overflow the door station jitter buffer (clicks)
+                delay = started + sent * 0.02 - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                self._send_audio_frame(encode(pcm), marker=sent == 0)
+                sent += 1
+        finally:
+            self._talking -= 1
         return sent
+
+    def _send_audio_frame(self, payload: bytes, marker: bool = False) -> None:
+        if self._tx is None:
+            self._tx = SrtpContext(self._audio_key)
+        header = struct.pack("!BBHII", 0x80, (0x80 if marker else 0) | self._audio_pt, self._tx_seq & 0xFFFF,
+                             self._tx_ts & 0xFFFFFFFF, self._tx_ssrc)
+        self._transports[0].sendto(self._tx.protect(header + payload), self._audio_dst)
+        self._tx_seq += 1
+        self._tx_ts += 160
+
+    async def _send_silence(self) -> None:
+        """Encoded silence while we do not talk, like the app: the gateway hangs up a call after
+        ≈ 30 s without our audio. Digital silence leaves the door station microphone on."""
+        silence = SpeexEncoder().encode(bytes(SPEEX_FRAME_BYTES))
+        started, frames = time.monotonic(), 0
+        with contextlib.suppress(asyncio.CancelledError):
+            while not self.ended.is_set():
+                frames += 1
+                await asyncio.sleep(max(0.0, started + frames * 0.02 - time.monotonic()))
+                if self._talking:
+                    started, frames = time.monotonic(), 0
+                elif self._audio_dst:
+                    self._send_audio_frame(silence, marker=frames == 1)
 
     # -- signalling ------------------------------------------------------------------------------
 
@@ -322,6 +347,8 @@ class DoorCall:
             self._audio.srtp = SrtpContext(audio["key"])
             self._audio_dst = (host, audio["port"])
             self._audio_pt = audio["pt"]
+        if self._audio_dst and self._audio_pt == SPEEX_PT:
+            self._silence_task = asyncio.create_task(self._send_silence())
         if self.conn.media_relay and host:
             targets = [(transport, (host, m["port"]), key)
                        for m, transport, key in ((audio, self._rtp_ports[0], self._audio_key),
@@ -399,6 +426,9 @@ class DoorCall:
         if self._keepalive_task:
             self._keepalive_task.cancel()
             self._keepalive_task = None
+        if self._silence_task:
+            self._silence_task.cancel()
+            self._silence_task = None
         for transport in self._transports:
             transport.close()
         self._transports = []

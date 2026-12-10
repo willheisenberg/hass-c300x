@@ -12,10 +12,10 @@
  *       confirm: true                # tap twice to press
  *
  * Shows the last image without calling the door station. "Live" opens Home Assistant's own camera
- * player inside the card (video and sound),
- * with the buttons right below it. The live view stops by itself after a few minutes.
+ * player inside the card (video, sound and, with the two-way audio labs feature, the talk button),
+ * with the buttons right below it. The live view stops when the gateway ends the call (60 s).
  */
-const LIVE_LIMIT_MS = 170 * 1000; // the integration ends a call after 3 minutes
+const LIVE_LIMIT_MS = 170 * 1000; // safety net: the gateway ends every call after 60 s
 const CONFIRM_MS = 3000;
 
 const TEXTS = {
@@ -65,6 +65,12 @@ class DoorentryCameraCard extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
+    if (this._live) {
+      const camera = hass.states[this._config.entity];
+      // the gateway ends every call after 60 s, like in the app: stop here rather than call again
+      if (camera?.state === "streaming") this._liveSeen = true;
+      else if (this._liveSeen) this._stopLive();
+    }
     if (this._live) {
       this._live.hass = hass;
       this._live.stateObj = hass.states[this._config.entity];
@@ -143,6 +149,10 @@ class DoorentryCameraCard extends HTMLElement {
       img.dataset.src = camera.attributes.entity_picture;
       img.src = `${camera.attributes.entity_picture}&t=${Date.now()}`; // a fresh one after a live view
     }
+    // answered (from any card or automation): the live view brings the visitor's voice and the microphone
+    const answered = Boolean(camera?.attributes.answered);
+    if (answered && !this._answered && !this._live) this._startLive();
+    this._answered = answered;
     this._renderButtons();
   }
 
@@ -162,11 +172,12 @@ class DoorentryCameraCard extends HTMLElement {
       }
       box.style.display = this._config.buttons.length ? "" : "none";
     }
+    const address = this._hass.states[this._config.entity]?.attributes.address;
     for (const el of box.children) {
       const b = this._config.buttons.find((x) => x.entity === el.dataset.entity);
       const st = this._hass.states[b.entity];
       const armed = this._armed === b.entity;
-      el.disabled = !st || st.state === "unavailable";
+      el.disabled = !this._usable(st, address);
       el.classList.toggle("armed", armed);
       el.title = el.disabled ? this._t.unavailable : "";
       el.querySelector("ha-icon").icon = b.icon || st?.attributes.icon || "mdi:gesture-tap-button";
@@ -174,9 +185,16 @@ class DoorentryCameraCard extends HTMLElement {
     }
   }
 
+  _usable(st, address) {
+    // Answer / hang up carry the door station that rings or talks: only usable in its own card
+    // (anywhere while the bus has not named it yet)
+    const station = st?.attributes.station;
+    return Boolean(st) && st.state !== "unavailable" && (!station || !address || station === address);
+  }
+
   _press(b) {
     const st = this._hass.states[b.entity];
-    if (!st || st.state === "unavailable") return;
+    if (!this._usable(st, this._hass.states[this._config.entity]?.attributes.address)) return;
     if (b.confirm && this._armed !== b.entity) {
       this._armed = b.entity;
       clearTimeout(this._armTimer);
@@ -218,6 +236,7 @@ class DoorentryCameraCard extends HTMLElement {
       const media = this.shadowRoot.querySelector(".media");
       media.replaceChildren(live);
       this._live = live;
+      this._liveSeen = false;
       this._liveTimer = setTimeout(() => this._stopLive(), LIVE_LIMIT_MS);
     } finally {
       this._starting = false;
