@@ -316,6 +316,13 @@ class DoorGateway:
             return self._ring_station
         return None
 
+    @property
+    def ringing_station(self) -> str | None:
+        """Door station that rings now, not answered (the main one until the bus names it)."""
+        if self._ring_started is None or self._answered:
+            return None
+        return self.early_station
+
     # -- video while ringing -----------------------------------------------------------------------
 
     @property

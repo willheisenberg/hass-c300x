@@ -113,7 +113,7 @@ automation:
 
 Without answering, the message is played once the ringing is over, because a door station refuses our calls while it rings. If the visitor hung up less than 15 s ago, the message is refused rather than played to an empty door.
 
-A dashboard card per door station comes with the integration (`custom:doorentry-camera-card`, no extra installation): the last image, a **Live** button (video, sound and the microphone button, right in the card) and the buttons of that station. Buttons with `confirm: true` must be tapped twice. *Answer* and *Hang up* are only usable in the card of the station that rings or talks.
+A dashboard card per door station comes with the integration (`custom:doorentry-camera-card`, no extra installation): the last image, a **Live** button (video, sound and the microphone button, right in the card) and the buttons of that station. Buttons with `confirm: true` must be tapped twice. *Answer* and *Hang up* are only usable in the card of the station that rings or talks. While a station rings, its card shows a red bar and plays a doorbell sound (at most a minute; `ring_sound: false` turns it off). Browsers only play sound after a tap on the page: tap the bar if it asks for it. For a tab in the background, turn off *Profile → This browser → Suspend background connections*. A pressed button flashes.
 
 ```yaml
 type: custom:doorentry-camera-card

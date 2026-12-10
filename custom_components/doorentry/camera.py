@@ -83,9 +83,10 @@ class DoorCamera(DoorEntryEntity, Camera):
 
     @property
     def extra_state_attributes(self) -> dict:
-        # answered: the dashboard card opens its live view
+        # ringing: for the doorbell sound of the dashboard card; answered: its live view opens
         gateway = self.gateway
-        return {"address": self.station, "answered": gateway.answered and gateway.early_station == self.station}
+        return {"address": self.station, "ringing": gateway.ringing_station == self.station,
+                "answered": gateway.answered and gateway.early_station == self.station}
 
     @property
     def available(self) -> bool:

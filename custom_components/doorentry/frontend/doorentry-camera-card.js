@@ -10,6 +10,7 @@
  *       name: Whole gate
  *       icon: mdi:gate
  *       confirm: true                # tap twice to press
+ *   ring_sound: false                # optional: no doorbell sound in this card
  *
  * Shows the last image without calling the door station. "Live" opens Home Assistant's own camera
  * player inside the card (video, sound and, with the two-way audio labs feature, the talk button),
@@ -17,11 +18,43 @@
  */
 const LIVE_LIMIT_MS = 170 * 1000; // safety net: the gateway ends every call after 60 s
 const CONFIRM_MS = 3000;
+const RING_EVERY_MS = 3000; // the doorbell sound repeats while it rings
+const RING_LIMIT_MS = 60 * 1000;
+
+// one audio context for all cards: browsers only let it play after a tap or click on the page
+let audio;
+function doorbellAudio() {
+  if (!audio && window.AudioContext) {
+    audio = new AudioContext();
+    const unlock = () => audio.resume();
+    for (const type of ["pointerdown", "keydown"]) document.addEventListener(type, unlock, { capture: true });
+  }
+  return audio;
+}
+
+function playDingDong(ctx) {
+  const t0 = ctx.currentTime;
+  for (const [freq, at] of [[784, 0], [622, 0.45]]) { // G5, D#5
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, t0 + at);
+    gain.gain.exponentialRampToValueAtTime(0.4, t0 + at + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + at + 1.2);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t0 + at);
+    osc.stop(t0 + at + 1.3);
+  }
+}
 
 const TEXTS = {
-  en: { live: "Live", stop: "Stop", confirm: "Tap again", unavailable: "Unavailable" },
-  de: { live: "Live", stop: "Beenden", confirm: "Nochmal tippen", unavailable: "Nicht verfügbar" },
-  fr: { live: "Direct", stop: "Arrêter", confirm: "Appuyer à nouveau", unavailable: "Indisponible" },
+  en: { live: "Live", stop: "Stop", confirm: "Tap again", unavailable: "Unavailable",
+        ringing: "Ringing", sound: "Tap here to hear the doorbell" },
+  de: { live: "Live", stop: "Beenden", confirm: "Nochmal tippen", unavailable: "Nicht verfügbar",
+        ringing: "Es klingelt", sound: "Hier tippen, um die Klingel zu hören" },
+  fr: { live: "Direct", stop: "Arrêter", confirm: "Appuyer à nouveau", unavailable: "Indisponible",
+        ringing: "On sonne", sound: "Toucher ici pour entendre la sonnette" },
 };
 
 async function loadCameraPlayer(hass, stateObj) {
@@ -88,6 +121,7 @@ class DoorentryCameraCard extends HTMLElement {
 
   disconnectedCallback() {
     this._stopLive(); // leaving the dashboard ends the call to the door station
+    this._ring(false);
   }
 
   get _t() {
@@ -109,17 +143,28 @@ class DoorentryCameraCard extends HTMLElement {
                min-height: 44px; padding: 0 12px; border-radius: 12px; border: none; cursor: pointer;
                font: inherit; color: var(--primary-text-color);
                background: var(--secondary-background-color, rgba(127, 127, 127, 0.15)); }
+        .btn.sent { animation: sent 1.2s ease-out; }
+        .btn.failed { background: var(--error-color, #db4437); color: #fff; }
+        @keyframes sent { 0%, 40% { background: var(--primary-color); color: var(--text-primary-color, #fff); } }
         .btn.armed { background: var(--error-color, #db4437); color: #fff; }
         .btn:disabled { opacity: 0.4; cursor: default; }
+        .ring { display: none; padding: 8px 16px; cursor: pointer; font-weight: 500;
+                color: #fff; background: var(--error-color, #db4437); }
+        .ring.on { display: block; }
         .live { min-height: 36px; border-radius: 18px; padding: 0 16px; border: none; cursor: pointer;
                 font: inherit; color: var(--text-primary-color, #fff); background: var(--primary-color); }
       </style>
       <ha-card>
         <div class="head"><span class="title"></span><button class="live"></button></div>
+        <div class="ring"></div>
         <div class="media"></div>
         <div class="buttons"></div>
       </ha-card>`;
     root.querySelector(".live").addEventListener("click", () => (this._live ? this._stopLive() : this._startLive()));
+    root.querySelector(".ring").addEventListener("click", () => {
+      doorbellAudio()?.resume();
+      this._render();
+    });
     root.querySelector(".media").appendChild(this._image());
     this._built = true;
     this._buttonsKey = undefined;
@@ -153,7 +198,37 @@ class DoorentryCameraCard extends HTMLElement {
     const answered = Boolean(camera?.attributes.answered);
     if (answered && !this._answered && !this._live) this._startLive();
     this._answered = answered;
+    const ringing = Boolean(camera?.attributes.ringing);
+    this._ring(ringing && this._config.ring_sound !== false && !this._live);
+    const banner = root.querySelector(".ring");
+    banner.classList.toggle("on", ringing);
+    banner.textContent = ringing && this._ringTimer && audio?.state !== "running"
+      ? `${this._t.ringing} – ${this._t.sound}` : this._t.ringing;
     this._renderButtons();
+  }
+
+  _ring(on) {
+    // the doorbell sound, while this door station rings (at most a minute)
+    if (!on || this._ringDone) {
+      clearInterval(this._ringTimer);
+      this._ringTimer = undefined;
+      if (!on) this._ringDone = false;
+      return;
+    }
+    if (this._ringTimer) return;
+    const ctx = doorbellAudio();
+    if (!ctx) return;
+    this._ringSince = Date.now();
+    const tick = () => {
+      if (Date.now() - this._ringSince > RING_LIMIT_MS) {
+        this._ringDone = true; // quiet until the next ring
+        return this._ring(true);
+      }
+      if (ctx.state === "running") playDingDong(ctx);
+      else ctx.resume().catch(() => {}); // blocked until a tap on the page: the banner asks for it
+    };
+    this._ringTimer = setInterval(tick, RING_EVERY_MS);
+    tick();
   }
 
   _renderButtons() {
@@ -208,13 +283,25 @@ class DoorentryCameraCard extends HTMLElement {
     this._armed = undefined;
     clearTimeout(this._armTimer);
     this._renderButtons();
+    const el = [...this.shadowRoot.querySelectorAll(".btn")].find((x) => x.dataset.entity === b.entity);
+    this._flash(el, "sent"); // the press is seen right away
     const domain = b.entity.split(".")[0];
     const service = domain === "button" ? "press" : domain === "lock" ? "open" : "turn_on";
     this._hass.callService(domain, service, { entity_id: b.entity }).catch((err) => {
+      this._flash(el, "failed");
       this.dispatchEvent(new CustomEvent("hass-notification", {
         detail: { message: err?.message || String(err) }, bubbles: true, composed: true,
       }));
     });
+  }
+
+  _flash(el, cls) {
+    if (!el) return;
+    el.classList.remove("sent", "failed");
+    void el.offsetWidth; // restart the animation on a quick second press
+    el.classList.add(cls);
+    clearTimeout(el._flashTimer);
+    el._flashTimer = setTimeout(() => el.classList.remove(cls), cls === "failed" ? 3000 : 1200);
   }
 
   async _startLive() {
