@@ -970,13 +970,35 @@ async def test_image_refresh_calls_every_station_but_not_while_it_rings(
         return b"jpeg"
 
     with patch.object(gateway, "snapshot", snapshot):
-        await gateway.refresh_images()
+        assert await gateway.refresh_images() == ["21"]  # still without a new image
         assert called == ["210", "21", "22"]
         called.clear()
         gateway._ring_started = 1.0  # it rings
-        await gateway.refresh_images()
+        assert await gateway.refresh_images(["21"]) == ["21"]
         assert called == []
         gateway._ring_started = None
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_failed_image_refresh_is_tried_again_until_it_works(
+    hass: HomeAssistant, certificate, mock_gateway,
+) -> None:
+    """Seen on 2026-12-10: one station unreachable for a moment kept its old image for hours."""
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    from custom_components.doorentry import FIRST_IMAGE_DELAY, IMAGE_RETRY
+
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 21", "image_from": "00:00", "image_until": "00:00"})
+    refresh = AsyncMock(side_effect=[["210"], ["210"], []])
+    with patch("custom_components.doorentry.gateway.DoorGateway.refresh_images", refresh):
+        await _setup(hass, entry)
+        now = dt.datetime.now(dt.UTC)
+        for delay in (FIRST_IMAGE_DELAY, FIRST_IMAGE_DELAY + IMAGE_RETRY, FIRST_IMAGE_DELAY + 2 * IMAGE_RETRY,
+                      FIRST_IMAGE_DELAY + 3 * IMAGE_RETRY):
+            async_fire_time_changed(hass, now + dt.timedelta(seconds=delay + 1))
+            await hass.async_block_till_done()
+        assert [c.args for c in refresh.call_args_list] == [(None,), (["210"],), (["210"],)]
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 

@@ -705,18 +705,26 @@ class DoorGateway:
         return (self._ring_started is not None or self._ring_call is not None or self.in_call or self.answered
                 or self.early_video)
 
-    async def refresh_images(self) -> None:
-        """New image of every door station, one after the other. Skipped while it rings or talks."""
-        for station in self.stations:
+    async def refresh_images(self, stations: list[str] | None = None) -> list[str]:
+        """New image of every door station (or of ``stations``), one after the other. Skipped while
+        it rings or talks. Returns the stations still without a new image."""
+        todo = list(self.stations if stations is None else stations)
+        missing: list[str] = []
+        while todo:
             if self.busy:
                 _LOGGER.debug("Image refresh skipped: busy")
-                return
+                return missing + todo
+            station = todo.pop(0)
             try:
-                await self.snapshot(station=station, quiet=True)
+                image = await self.snapshot(station=station, quiet=True)
             except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
                 _LOGGER.debug("Image refresh of door station %s failed: %r", station, err)
+                image = None
             if not self._users:  # nobody started watching meanwhile: do not let the call linger
                 await self.hangup()
+            if image is None:
+                missing.append(station)
+        return missing
 
     def current_image(self, station: str | None = None) -> bytes | None:
         decoder = self._live_decoder(station)

@@ -5,7 +5,8 @@ import datetime as dt
 import logging
 import shutil
 import ssl
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,7 @@ from .sip import SipError, make_ssl_context
 _LOGGER = logging.getLogger(__name__)
 
 FIRST_IMAGE_DELAY = 30  # s after startup, once the connections are up
+IMAGE_RETRY = 5 * 60  # s until a door station without a new image is tried again
 
 PLATFORMS = [
     Platform.BINARY_SENSOR,
@@ -267,10 +269,20 @@ async def _async_setup_images(hass: HomeAssistant, entry: DoorEntryConfigEntry, 
     start = dt.time.fromisoformat(entry.options.get(CONF_IMAGE_FROM, DEFAULT_IMAGE_FROM))
     end = dt.time.fromisoformat(entry.options.get(CONF_IMAGE_UNTIL, DEFAULT_IMAGE_UNTIL))
 
-    async def _refresh(_now: dt.datetime) -> None:
+    retry: list[Callable[[], None]] = []  # the pending retry of the stations that failed
+
+    async def _refresh(_now: dt.datetime, stations: list[str] | None = None) -> None:
+        for cancel in retry:
+            cancel()
+        retry.clear()
         if not image_time(dt_util.now().time(), start, end):
             return
-        await gateway.refresh_images()
+        if missing := await gateway.refresh_images(stations):
+            # unreachable for a moment (Wi-Fi, network): again in a few minutes, until it works
+            _LOGGER.debug("No new image of %s, trying again in %d min", missing, IMAGE_RETRY // 60)
+            retry.append(async_call_later(hass, IMAGE_RETRY, partial(_refresh, stations=missing)))
+
+    entry.async_on_unload(lambda: [cancel() for cancel in retry])
 
     entry.async_on_unload(async_track_time_interval(
         hass, _refresh, dt.timedelta(minutes=interval), name=f"{DOMAIN} image refresh", cancel_on_shutdown=True))

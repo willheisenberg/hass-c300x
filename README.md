@@ -163,7 +163,7 @@ The SIP certificate signed by the cloud is valid for about 2 years.
 - **Stair light address**: empty by default.
 - **Speaker gain** (18 dB by default): amplification of what is played on the door station speaker (messages and the microphone).
 - **Names**: for example `21=Gate, 210=Front door, 230=Garage`. They name the cameras and the lock buttons, and appear as the `name` attribute of the events.
-- **Image refresh** (60 min by default), **from** (7:00) and **until** (22:00): minutes between two images of every door station, only within these times (across midnight if *until* is earlier). Skipped while it rings or talks. 0 = only after rings and live views.
+- **Image refresh** (60 min by default), **from** (7:00) and **until** (22:00): minutes between two images of every door station, only within these times (across midnight if *until* is earlier). Skipped while it rings or talks. A door station that gave no image (network down for a moment) is tried again every 5 min until it does. 0 = only after rings and live views.
 - **Record answered calls** (off by default): saves what the visitor says during a call answered from Home Assistant, as a WAV file in `doorentry_recordings` in the configuration folder. Recording people may require their consent: tell them, for example in the message you play.
 
 ## Limitations

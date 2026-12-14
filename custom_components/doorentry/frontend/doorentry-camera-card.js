@@ -18,6 +18,7 @@
  */
 const LIVE_LIMIT_MS = 170 * 1000; // safety net: the gateway ends every call after 60 s
 const CONFIRM_MS = 3000;
+const FOLLOW_MS = 1000; // still image refresh while the video comes in
 const RING_EVERY_MS = 3000; // the doorbell sound repeats while it rings
 const RING_LIMIT_MS = 60 * 1000;
 
@@ -121,6 +122,7 @@ class DoorentryCameraCard extends HTMLElement {
 
   disconnectedCallback() {
     this._stopLive(); // leaving the dashboard ends the call to the door station
+    this._follow(false);
     this._ring(false);
   }
 
@@ -190,10 +192,14 @@ class DoorentryCameraCard extends HTMLElement {
     root.querySelector(".live").textContent = this._live ? this._t.stop : this._t.live;
     root.querySelector(".live").disabled = !camera || camera.state === "unavailable";
     const img = root.querySelector("img");
-    if (img && camera?.attributes.entity_picture && img.dataset.src !== camera.attributes.entity_picture) {
-      img.dataset.src = camera.attributes.entity_picture;
-      img.src = `${camera.attributes.entity_picture}&t=${Date.now()}`; // a fresh one after a live view
+    const picture = camera?.attributes.entity_picture;
+    // the picture URL only changes every few minutes: load it again when the video starts or stops
+    if (img && picture && (img.dataset.src !== picture || this._cameraState !== camera.state)) {
+      img.dataset.src = picture;
+      img.src = `${picture}&t=${Date.now()}`;
     }
+    this._cameraState = camera?.state;
+    this._follow(camera?.state === "streaming" && !this._live);
     // answered (from any card or automation): the live view brings the visitor's voice and the microphone
     const answered = Boolean(camera?.attributes.answered);
     if (answered && !this._answered && !this._live) this._startLive();
@@ -229,6 +235,20 @@ class DoorentryCameraCard extends HTMLElement {
     };
     this._ringTimer = setInterval(tick, RING_EVERY_MS);
     tick();
+  }
+
+  _follow(on) {
+    // while the door station rings (or another view calls it), its video is coming in: show it
+    if (!on) {
+      clearInterval(this._followTimer);
+      this._followTimer = undefined;
+      return;
+    }
+    if (this._followTimer) return;
+    this._followTimer = setInterval(() => {
+      const img = this.shadowRoot?.querySelector("img");
+      if (img?.dataset.src && img.complete) img.src = `${img.dataset.src}&t=${Date.now()}`;
+    }, FOLLOW_MS);
   }
 
   _renderButtons() {
