@@ -48,6 +48,9 @@ RECORD_GAIN_DB = 24.0
 # The bus ring frame waits this long for the frame naming the door station (*8*9#1#4*<station>##).
 # Seen 0.3 s to 6 s after the ring frame: a later one comes as a separate "ring_station" event.
 STATION_WAIT = 2.0
+# After a call that was watched ends, go2rtc calls the station again within 2 s before it notices
+# that nobody watches any more (seen 2026-12-21: a 5 s call after every answered ring)
+LIVE_COOLDOWN = 8.0
 # 4<unit> = an indoor unit, 4 alone = the gateway (opened from the app)
 INDOOR_UNIT = re.compile(r"^4(\d{3})?$")
 
@@ -123,6 +126,7 @@ class DoorGateway:
         self._ring_station: str | None = None  # the station of the ringing call, once the bus named it
         self._station_frames = False  # the bus names the ringing station (*8*9#1#4*<station>##)
         self._quiet_call = False  # the current call only refreshes images: not shown as a call
+        self._live_ended: dict[str, float] = {}  # door station -> when its watched call ended
         self._call_listeners: list[Callable[[], None]] = []
         # Video while the door station rings (cloud early media): call id, receiver, decoder
         self._early: tuple[str, EarlyVideo, JpegDecoder] | None = None
@@ -241,8 +245,10 @@ class DoorGateway:
 
     def _on_cloud_ring(self, call: RingCall) -> None:
         self._ring_call = call
-        if self._early is None:
-            self._ring_station = None  # named by the bus frames that follow
+        if self._early is None and self._ring_started is None:
+            # named by the bus frames that follow (seen 2026-12-10: the bus named the elevator 1 s
+            # before the cloud INVITE came; clearing it then moved the ring to the main station)
+            self._ring_station = None
         if (m := re.match(r"<?sips?:([^@>]+)@", call.caller)) and m.group(1) in TARGET_USERS:
             self.target_user = m.group(1)  # the gateway calls from its own user
         if self._early is None and (self._early_task is None or self._early_task.done()):
@@ -257,6 +263,10 @@ class DoorGateway:
         await asyncio.sleep(delay)
         self._pending_ring = None
         call = self._ring_call
+        if self._held_ring is not None:
+            # the bus rang and waits for its station frame (seen 2026-12-14: 1.4 s after the ring
+            # frame, the INVITE in between): confirmed, the station frame reports the ring
+            return
         if self.monitor.alive and call is not None and self._ring_started is None:
             # The bus is up but saw no ring: the INVITE alone is not trusted (its From is not
             # authenticated), no doorbell event, no answer, no video
@@ -282,6 +292,8 @@ class DoorGateway:
                 self._answered_watchdog.cancel()
             self._answered_watchdog = None
             self._answered_ended = asyncio.get_running_loop().time()
+            if station := self.early_station:
+                self._live_ended[station] = self._answered_ended
             _LOGGER.debug("Answered door call ended (%s)", reason)
         task = asyncio.create_task(self._stop_early(call_id))
         self._tasks.add(task)
@@ -429,6 +441,7 @@ class DoorGateway:
             raise SipError("The ring is over")
         self._answered = call.call_id
         self._ring_call = None
+        self._early[1].start_silence()  # keeps the call up for the gateway's 60 s
         if self.record_dir:
             packets: list[bytes] = []
             self._early[1].add_audio_listener(packets.append)
@@ -644,6 +657,8 @@ class DoorGateway:
         if decoder.latest:
             self._set_image(call.devaddr, decoder.latest)
         if self._call is call:
+            if not self._quiet_call and self._users:
+                self._live_ended[call.devaddr] = asyncio.get_running_loop().time()
             self._call = self._decoder = self._conn = None
             self._quiet_call = False
         self._notify()
@@ -768,6 +783,9 @@ class DoorGateway:
             return
         if join_only and not (self.in_call and self._call.devaddr == station and not self._quiet_call):
             raise SipBusy(f"No live view of door station {station} to join")
+        ended = self._live_ended.get(station)
+        if ended is not None and asyncio.get_running_loop().time() - ended < LIVE_COOLDOWN:
+            raise SipBusy(f"The call of door station {station} just ended")
         async with self.session(station) as call:
             yield LiveCall(call.audio_pt, call.ended, call.add_video_listener, call.add_audio_listener,
                            lambda frames: self._talk_call(call, frames))

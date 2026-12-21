@@ -172,3 +172,41 @@ async def test_answered_call_talks_on_the_same_ports() -> None:
         await early.stop()
         at.close()
         vt.close()
+
+
+async def test_answered_call_sends_silence_until_we_talk() -> None:
+    """Seen 2026-12-14: an answered ring without our audio ended after 31 s, not 60 s."""
+    loop = asyncio.get_running_loop()
+    audio_relay, video_relay = _Relay(), _Relay()
+    at, _ = await loop.create_datagram_endpoint(lambda: audio_relay, local_addr=("127.0.0.1", 0))
+    vt, _ = await loop.create_datagram_endpoint(lambda: video_relay, local_addr=("127.0.0.1", 0))
+    early = EarlyVideo("127.0.0.1")
+    try:
+        await early.start(offer_with_audio("127.0.0.1", at.get_extra_info("sockname")[1],
+                                           vt.get_extra_info("sockname")[1]))
+        answer = early.answer_sdp()
+        await asyncio.wait_for(audio_relay.got_packet.wait(), 2)
+        received: list[bytes] = []
+        audio_relay.datagram_received = lambda data, addr: received.append(data)
+        early.start_silence()
+        await asyncio.sleep(0.15)
+
+        async def frames():
+            for _ in range(3):
+                yield b"\x00" * 320
+
+        await early.send_audio(frames(), lambda pcm: b"speex")
+        await asyncio.sleep(0.05)
+        ctx = SrtpContext(re.search(r"m=audio(?:.|\r\n)*?inline:(\S+)", answer).group(1))
+        plain = [p for p in (ctx.unprotect(d) for d in received) if p and p[1] & 0x7F == 96]
+        speech = [p for p in plain if p.endswith(b"speex")]
+        assert len(plain) - len(speech) >= 3  # silence before (and after) the speech
+        assert len(speech) == 3
+        assert len({p[8:12] for p in plain}) == 1  # one stream: the speech continues the silence
+        seqs = [struct.unpack("!H", p[2:4])[0] for p in plain]
+        assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+    finally:
+        await early.stop()
+        at.close()
+        vt.close()
+    assert early._silence_task is None

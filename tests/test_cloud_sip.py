@@ -457,3 +457,31 @@ async def test_call_through_the_cloud(gw_proxy) -> None:
     assert ";ob>" in invites[1].header("Contact")
     assert len({addr for _, addr in gw_proxy.relay_packets}) == 2  # from our audio and video ports
     assert all(len(data) == 12 + 10 and data[1] & 0x7F == 127 for data, _ in gw_proxy.relay_packets)
+
+
+async def test_cloud_connects_over_ipv4_first(monkeypatch) -> None:
+    """Seen 2026-12-20: over IPv6 the proxy took the connection but never answered a REGISTER."""
+    import socket
+
+    from custom_components.doorentry.cloud import CloudConnection
+
+    families: list[int] = []
+    fail = {"v4": False}
+    server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    real = asyncio.open_connection
+
+    async def fake_open(host, port, **kwargs):
+        families.append(kwargs.get("family"))
+        if kwargs.get("family") == socket.AF_INET and len(families) == 1 and fail["v4"]:
+            raise OSError("no IPv4 route")
+        return await real(host, port, **kwargs)
+
+    monkeypatch.setattr(asyncio, "open_connection", fake_open)
+    for fail["v4"], expected in ((False, [socket.AF_INET]), (True, [socket.AF_INET, socket.AF_UNSPEC])):
+        families.clear()
+        conn = CloudConnection("gw", "acc", None, "127.0.0.1", port)
+        await conn.connect()
+        assert families == expected
+        await conn.close()
+    server.close()

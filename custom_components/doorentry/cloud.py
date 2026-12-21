@@ -18,6 +18,7 @@ import hashlib
 import logging
 import os
 import re
+import socket
 import ssl
 import uuid
 from collections.abc import Callable
@@ -162,11 +163,19 @@ class CloudConnection(SipConnection):
         return super().build_request(method, uri, **kwargs)
 
     async def connect(self, timeout: float = 10) -> None:
-        self._reader, self._writer = await asyncio.wait_for(
-            asyncio.open_connection(self.host, self.port, ssl=self._ssl,
-                                    server_hostname=CLOUD_CN if self._ssl else None),
-            timeout,
-        )
+        # IPv4 first: seen 2026-12-20 on a home network with IPv6, the proxy took the TLS
+        # connection over IPv6 but never answered a REGISTER on it
+        for family in (socket.AF_INET, socket.AF_UNSPEC):
+            try:
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_connection(self.host, self.port, ssl=self._ssl, family=family,
+                                            server_hostname=CLOUD_CN if self._ssl else None),
+                    timeout,
+                )
+                break
+            except (OSError, TimeoutError):
+                if family == socket.AF_UNSPEC:
+                    raise
         if self._ssl:
             peer = self._writer.get_extra_info("peercert") or {}
             cn = next((v for rdn in peer.get("subject", ()) for k, v in rdn if k == "commonName"), None)

@@ -128,6 +128,25 @@ async def test_late_station_frame_never_reports_a_wrong_station(
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+async def test_cloud_ring_after_the_bus_keeps_the_station(hass: HomeAssistant, certificate, mock_gateway) -> None:
+    """Seen on 2026-12-10: the bus named the elevator, the cloud INVITE came 1 s later."""
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 21, 212"})
+    await _setup(hass, entry)
+    gateway = entry.runtime_data
+    gateway.monitor._set_connected(True)
+    for listener in list(gateway.monitor._listeners):
+        listener(DoorEvent("ring", "21", "*8*1#1#4#21*137##"))
+        listener(DoorEvent("ring_station", "212", "*8*9#1#4*212##"))
+    await hass.async_block_till_done()
+    assert gateway.active_station == "212"
+    with patch.object(gateway, "_start_early", AsyncMock()):
+        gateway.cloud._on_ring(RingCall("ring-1", "sip:MHT@x", SipMessage("INVITE x SIP/2.0"), "t"))
+        await hass.async_block_till_done()
+    assert gateway.active_station == "212" and gateway.early_station == "212"
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 async def test_single_station_keeps_the_ring_frame_address(hass: HomeAssistant, config_entry, mock_gateway) -> None:
     """One door station and no station frames: the ring frame's address is the station."""
     await _setup(hass, config_entry)
@@ -301,6 +320,36 @@ async def test_cloud_ring_fires_without_bus_frame(hass: HomeAssistant, config_en
     assert await hass.config_entries.async_unload(config_entry.entry_id)
 
 
+async def test_slow_station_frame_keeps_the_cloud_ring(
+    hass: HomeAssistant, certificate, mock_gateway, monkeypatch,
+) -> None:
+    """Seen on 2026-12-14: bus ring, INVITE 0.1 s later, the station frame only after RING_MERGE.
+    The ring must stay answerable, not be dropped as unconfirmed."""
+    monkeypatch.setattr("custom_components.doorentry.gateway.RING_MERGE", 0.02)
+    monkeypatch.setattr("custom_components.doorentry.gateway.STATION_WAIT", 0.2)
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 22, 212"})
+    await _setup(hass, entry)
+    gateway = entry.runtime_data
+    gateway.monitor._set_connected(True)
+    fired: list[DoorEvent] = []
+    gateway.add_listener(fired.append)
+    for listener in list(gateway.monitor._listeners):
+        listener(DoorEvent("ring", "21", "*8*1#1#4#21*137##"))
+    with patch.object(gateway, "_start_early", AsyncMock()), patch.object(gateway, "_stop_early", AsyncMock()) as stop:
+        call = RingCall("ring-1", "sip:MHT@x", SipMessage("INVITE x SIP/2.0"), "t")
+        gateway.cloud.ringing["ring-1"] = call
+        gateway.cloud._on_ring(call)
+        await asyncio.sleep(0.06)  # past RING_MERGE, the station frame still to come
+        stop.assert_not_called()
+        for listener in list(gateway.monitor._listeners):
+            listener(DoorEvent("ring_station", "212", "*8*9#1#4*212##"))
+        await hass.async_block_till_done()
+    assert [(e.kind, e.address) for e in fired] == [("ring", "212")]
+    assert gateway._unconfirmed is None and gateway._ring_call is call
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 async def test_cancel_before_merge_window_fires_nothing(
     hass: HomeAssistant, config_entry, mock_gateway, monkeypatch
 ) -> None:
@@ -393,6 +442,9 @@ class _FakeEarly:
     async def start(self, offer: str) -> str:
         self.offer = offer
         return "v=0\r\nanswer\r\n"
+
+    def start_silence(self) -> None:
+        self.silence = True
 
     async def stop(self) -> None:
         self.stopped = True
@@ -534,6 +586,7 @@ async def test_answer_talk_and_hang_up(hass: HomeAssistant, config_entry, mock_g
         assert hass.states.get(answer_button).state == STATE_UNAVAILABLE  # already answered
         assert hass.states.get(hang_up_button).state != STATE_UNAVAILABLE
         assert gateway.early_video  # the video keeps coming
+        assert _FakeEarly.instances[0].silence  # or the gateway hangs up after 31 s
 
         assert await gateway.talk("tts.mp3", lambda: type("E", (), {"encode": lambda _s, p: b"spx:" + p,
                                                                      "close": lambda _s: None})()) == 0.04
@@ -1024,3 +1077,34 @@ def test_image_time() -> None:
     assert image_time(t(7), t(7), t(22)) and not image_time(t(22), t(7), t(22))
     assert image_time(t(23), t(20), t(6)) and image_time(t(5), t(20), t(6)) and not image_time(t(12), t(20), t(6))
     assert image_time(t(3), t(0), t(0))  # same time: always
+
+
+async def test_no_new_call_right_after_an_answered_call(
+    hass: HomeAssistant, certificate, mock_gateway, monkeypatch,
+) -> None:
+    """Seen 2026-12-21: go2rtc called the station again 2 s after the answered call ended."""
+    monkeypatch.setattr("custom_components.doorentry.gateway.LIVE_COOLDOWN", 0.1)
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate),
+                            options={"devaddr": "210, 212"})
+    await _setup(hass, entry)
+    gateway = entry.runtime_data
+    gateway._ring_station = "212"
+    gateway._answered = "ring-1"
+    with patch.object(gateway, "_stop_early", AsyncMock()):
+        gateway._on_cloud_ring_end("ring-1", "bye")
+        await hass.async_block_till_done()
+    with patch.object(gateway, "session") as session:
+        with pytest.raises(SipBusy, match="just ended"):
+            async with gateway.live("212"):
+                pass
+        session.assert_not_called()
+        with pytest.raises(SipBusy, match="No live view"):  # other stations are not held up
+            async with gateway.live("210", join_only=True):
+                pass
+    await asyncio.sleep(0.15)
+    with patch.object(gateway, "session") as session:
+        session.side_effect = SipError("called")
+        with pytest.raises(SipError, match="called"):  # after the pause it calls the station again
+            async with gateway.live("212"):
+                pass
+    assert await hass.config_entries.async_unload(entry.entry_id)

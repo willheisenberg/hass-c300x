@@ -343,7 +343,9 @@ class DoorentryCameraCard extends HTMLElement {
       const media = this.shadowRoot.querySelector(".media");
       media.replaceChildren(live);
       this._live = live;
-      this._liveSeen = false;
+      // already streaming when it starts (an answered ring): Home Assistant may send no update in
+      // between, and the end of that call would then go unnoticed (seen 2026-12-14)
+      this._liveSeen = this._hass.states[this._config.entity]?.state === "streaming";
       this._liveTimer = setTimeout(() => this._stopLive(), LIVE_LIMIT_MS);
     } finally {
       this._starting = false;

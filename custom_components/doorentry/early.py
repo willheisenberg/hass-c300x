@@ -23,8 +23,9 @@ import struct
 import time
 from collections.abc import AsyncIterator, Callable
 
-from .call import VideoStream, _bind_pair, _Rtp
+from .call import SPEEX_FRAME_BYTES, VideoStream, _bind_pair, _Rtp
 from .sip import SipError
+from .speex import SpeexEncoder
 from .srtp import SUITE, SrtpContext, new_inline_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -125,6 +126,12 @@ class EarlyVideo:
         self._audio_pt = 96
         self.stopped = False
         self.ended = asyncio.Event()
+        self._tx: SrtpContext | None = None  # our audio stream, shared by the silence and the talk
+        self._tx_ssrc = int.from_bytes(os.urandom(4), "big")
+        self._tx_seq = int.from_bytes(os.urandom(2), "big")
+        self._tx_ts = int.from_bytes(os.urandom(4), "big")
+        self._talking = 0
+        self._silence_task: asyncio.Task | None = None
 
     @property
     def packets(self) -> int:
@@ -191,26 +198,55 @@ class EarlyVideo:
         """Send 20 ms frames of 8 kHz s16le PCM, encoded with ``encode`` (Speex), paced on our clock."""
         if not self._audio_dst or self.stopped:
             raise SipError("No audio negotiated")
-        transport = self._transports[0]
-        ctx = SrtpContext(self._keys[0])
-        ssrc = int.from_bytes(os.urandom(4), "big")
-        seq = int.from_bytes(os.urandom(2), "big")
-        ts = int.from_bytes(os.urandom(4), "big")
         sent = 0
         started = time.monotonic()
-        async for pcm in pcm_frames:
-            if self.stopped:
-                break
-            marker = 0x80 if sent == 0 else 0
-            header = struct.pack("!BBHII", 0x80, marker | self._audio_pt, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc)
-            delay = started + sent * 0.02 - time.monotonic()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            transport.sendto(ctx.protect(header + encode(pcm)), self._audio_dst)
-            seq += 1
-            ts += 160
-            sent += 1
+        self._talking += 1  # the silence pauses meanwhile
+        try:
+            async for pcm in pcm_frames:
+                if self.stopped:
+                    break
+                delay = started + sent * 0.02 - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                self._send_audio_frame(encode(pcm), marker=sent == 0)
+                sent += 1
+        finally:
+            self._talking -= 1
         return sent
+
+    def _send_audio_frame(self, payload: bytes, marker: bool = False) -> None:
+        if self.stopped or not self._audio_dst or not self._transports:
+            return
+        if self._tx is None:
+            self._tx = SrtpContext(self._keys[0])
+        header = struct.pack("!BBHII", 0x80, (0x80 if marker else 0) | self._audio_pt, self._tx_seq & 0xFFFF,
+                             self._tx_ts & 0xFFFFFFFF, self._tx_ssrc)
+        self._transports[0].sendto(self._tx.protect(header + payload), self._audio_dst)
+        self._tx_seq += 1
+        self._tx_ts += 160
+
+    def start_silence(self) -> None:
+        """After the answer: encoded silence while we do not talk. Without our audio the gateway
+        ends the call after ≈ 31 s (seen 2026-12-14), with it after 60 s like the app.
+        Digital silence leaves the door station microphone on."""
+        if self._silence_task is None and self._audio_dst and not self.stopped:
+            self._silence_task = asyncio.create_task(self._send_silence())
+
+    async def _send_silence(self) -> None:
+        encoder = SpeexEncoder()
+        try:
+            silence = encoder.encode(bytes(SPEEX_FRAME_BYTES))
+        finally:
+            encoder.close()
+        started, frames = time.monotonic(), 0
+        with contextlib.suppress(asyncio.CancelledError):
+            while not self.stopped:
+                frames += 1
+                await asyncio.sleep(max(0.0, started + frames * 0.02 - time.monotonic()))
+                if self._talking:
+                    started, frames = time.monotonic(), 0
+                else:
+                    self._send_audio_frame(silence, marker=frames == 1)
 
     async def _keepalive(self, targets: list[tuple[asyncio.DatagramTransport, tuple[str, int], str]]) -> None:
         streams = [(t, dest, SrtpContext(key), int.from_bytes(os.urandom(4), "big")) for t, dest, key in targets]
@@ -239,6 +275,9 @@ class EarlyVideo:
             return
         self.stopped = True
         self.ended.set()
+        if self._silence_task and self._silence_task is not asyncio.current_task():
+            self._silence_task.cancel()
+        self._silence_task = None
         for transport in self._transports:
             transport.close()
         self._transports = []
