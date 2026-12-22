@@ -17,6 +17,9 @@ _LOGGER = logging.getLogger(__name__)
 
 BASE_URL = "https://www.myhomeweb.com"
 APP_VERSION = "legacy-doorentryforc300x-android-1.17.5"
+# Installations of the "DoorEntry for HOMETOUCH" app (com.bticino.doorentrytouch) belong to project MHT:
+# signed in as C3X, the cloud answers 211 (userComingFromMyHomePlay) and 401 to everything after.
+PROJECT_MHT = ("MHT", "doorentryforhometouch-android-1.9.7")
 TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 
@@ -73,11 +76,13 @@ class EliotClient:
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self._session = session
         self._token: str | None = None
+        self._project = "C3X"
+        self._status = 0
         self.email = ""
 
     async def _request(self, method: str, path: str, *, body: Any = None,
                        headers: dict[str, str] | None = None) -> tuple[Mapping[str, str], bytes]:
-        hdrs = {"prj_name": "C3X", **(headers or {})}
+        hdrs = {"prj_name": self._project, **(headers or {})}
         if self._token:
             hdrs["auth_token"] = self._token
         try:
@@ -85,6 +90,7 @@ class EliotClient:
                 method, BASE_URL + path, json=body, headers=hdrs, timeout=TIMEOUT
             ) as resp:
                 data = await resp.read()
+                self._status = resp.status
                 if resp.status in (401, 403, 432):
                     raise EliotAuthError(f"HTTP {resp.status}")
                 if resp.status == 404:
@@ -104,9 +110,16 @@ class EliotClient:
 
     async def login(self, email: str, password: str) -> None:
         self.email = email
+        self._project, app_version = "C3X", APP_VERSION
         headers, _ = await self._request(
-            "POST", "/eliot/users/sign_in", body={"username": email, "pwd": password, "appVersion": APP_VERSION}
+            "POST", "/eliot/users/sign_in", body={"username": email, "pwd": password, "appVersion": app_version}
         )
+        if self._status == 211:
+            _LOGGER.debug("Account of the HOMETOUCH app: signing in as project MHT")
+            self._project, app_version = PROJECT_MHT
+            headers, _ = await self._request(
+                "POST", "/eliot/users/sign_in", body={"username": email, "pwd": password, "appVersion": app_version}
+            )
         self._token = headers.get("auth_token")
         if not self._token:
             raise EliotAuthError("No auth_token in sign_in answer")
