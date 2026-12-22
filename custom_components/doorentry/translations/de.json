@@ -215,6 +215,9 @@
     },
     "cloud_failed": {
       "message": "Die BTicino-Cloud hat die Aktion abgelehnt: {error}"
+    },
+    "unknown_user": {
+      "message": "Keine Person mit der ID {id} hat Zugriff auf die Anlage."
     }
   },
   "issues": {

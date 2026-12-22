@@ -93,8 +93,8 @@ class EliotClient:
                 self._status = resp.status
                 if resp.status in (401, 403, 432):
                     raise EliotAuthError(f"HTTP {resp.status}")
-                if resp.status == 404:
-                    return resp.headers, b"[]"
+                if resp.status == 404 and method == "GET":
+                    return resp.headers, b"[]"  # nothing there (e.g. no SIP account yet)
                 if resp.status >= 400:
                     raise EliotError(f"{method} {path}: HTTP {resp.status}")
                 return resp.headers, data
@@ -172,7 +172,10 @@ class EliotClient:
 
     async def own_id(self) -> str:
         user = await self._json("GET", "/eliot/user")
-        return str((user or {}).get("id", ""))
+        own = str((user or {}).get("id") or "")
+        if not own:
+            raise EliotError("No id of the signed-in user")
+        return own
 
     async def invite(self, plant_id: str, email: str) -> None:
         """The cloud emails an invitation; it is accepted in the app with an own account."""

@@ -40,6 +40,77 @@ Every door station, lock and actuator has a bus address.
 - **Locks.** Open each door from the app and read the address on the Door event.
 - **Other actuators.** A lock address can be any bus actuator. On some installations, calling the elevator is one.
 
+#### Example: a building with a front door, two gates and an elevator
+
+Found as above on a real installation (German names, so German entity IDs):
+
+| Bus address | What it is | Option |
+|---|---|---|
+| 210 | Front door station (main), its lock opens the front door | *Door stations*, *Locks* |
+| 21 | Gate 1 station, its lock opens the gate's pedestrian door | *Door stations*, *Locks only after a ring* |
+| 22 | Gate 2 station, same | *Door stations*, *Locks only after a ring* |
+| 212 | Elevator station, its "lock" calls the elevator | *Door stations*, *Locks* |
+| 230 | Gate 1, whole gate | *Locks* |
+| 231 | Gate 2, whole gate | *Locks* |
+
+Options:
+
+```text
+Door stations:             210, 21, 22, 212
+Locks:                     210, 230, 231, 212
+Locks only after a ring:   21, 22
+Names:                     21=Tor 1, 22=Tor 2, 210=Haustür, 212=Fahrstuhl
+```
+
+The pedestrian doors 21 and 22 only open while their gate station rings or talks, so they are not
+in *Locks* but in *Locks only after a ring*. The lock of the main station (210) is the *Open door* button.
+One card per station, each with its own buttons:
+
+```yaml
+- type: custom:doorentry-camera-card
+  entity: camera.classe_300x_haustur
+  title: Haustür
+  buttons:
+    - entity: button.classe_300x_tur_offnen
+      name: Öffnen
+      icon: mdi:door
+    - button.classe_300x_abnehmen
+    - button.classe_300x_auflegen
+- type: custom:doorentry-camera-card
+  entity: camera.classe_300x_tor_1
+  title: Tor 1
+  buttons:
+    - entity: button.classe_300x_turoffner_21
+      name: Tür
+      icon: mdi:door-sliding
+    - entity: button.classe_300x_turoffner_230
+      name: Ganzes Tor
+      icon: mdi:gate
+    - button.classe_300x_abnehmen
+    - button.classe_300x_auflegen
+- type: custom:doorentry-camera-card
+  entity: camera.classe_300x_tor_2
+  title: Tor 2
+  buttons:
+    - entity: button.classe_300x_turoffner_22
+      name: Tür
+      icon: mdi:door-sliding
+    - entity: button.classe_300x_turoffner_231
+      name: Ganzes Tor
+      icon: mdi:gate
+    - button.classe_300x_abnehmen
+    - button.classe_300x_auflegen
+- type: custom:doorentry-camera-card
+  entity: camera.classe_300x_fahrstuhl
+  title: Fahrstuhl
+  buttons:
+    - entity: button.classe_300x_turoffner_212
+      name: Fahrstuhl holen
+      icon: mdi:elevator-passenger
+    - button.classe_300x_abnehmen
+    - button.classe_300x_auflegen
+```
+
 ### When someone rings
 
 While a door station rings, its camera shows the visitor without answering: the indoor units and the phones keep ringing. **Answer** takes the call. The others stop ringing, and the speaker and the live view now talk to the visitor. **Hang up** ends the call.

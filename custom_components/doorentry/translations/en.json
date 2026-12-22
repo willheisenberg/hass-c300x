@@ -215,6 +215,9 @@
     },
     "cloud_failed": {
       "message": "The BTicino cloud refused the action: {error}"
+    },
+    "unknown_user": {
+      "message": "Nobody with id {id} has access to the installation."
     }
   },
   "issues": {

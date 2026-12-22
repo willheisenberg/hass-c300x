@@ -4,6 +4,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
 from homeassistant.const import CONF_PASSWORD, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -76,6 +77,15 @@ async def test_invite_and_remove(hass: HomeAssistant, certificate, mock_gateway,
     cloud.invite.assert_awaited_with("42", "new@example.com")
     await hass.services.async_call(DOMAIN, "remove_user", {"user_id": "2"}, blocking=True)
     cloud.remove_user.assert_awaited_with("42", "2")
+
+
+async def test_remove_refuses_an_unknown_user(hass: HomeAssistant, certificate, mock_gateway, cloud) -> None:
+    await _setup(hass, certificate)
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(DOMAIN, "remove_user", {"user_id": "99"}, blocking=True)
+    with pytest.raises(vol.Invalid):
+        await hass.services.async_call(DOMAIN, "remove_user", {"user_id": "../2"}, blocking=True)
+    cloud.remove_user.assert_not_awaited()
 
 
 async def test_remove_refuses_the_own_account(hass: HomeAssistant, certificate, mock_gateway, cloud) -> None:

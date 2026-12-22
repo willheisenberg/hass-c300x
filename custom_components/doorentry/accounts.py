@@ -15,6 +15,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.service import async_register_admin_service
 
 from .const import CONF_PLANT_ID, DOMAIN
 from .eliot import EliotAuthError, EliotClient, EliotError
@@ -60,8 +61,13 @@ async def _run(hass: HomeAssistant, call: ServiceCall, action: str, value: str) 
         if action == SERVICE_INVITE:
             await client.invite(data[CONF_PLANT_ID], value)
         else:
-            if value == await client.own_id():
+            # fail closed: only a listed user, never our own account (an unknown own id refuses too)
+            own = await client.own_id()
+            if not own or value == own:
                 raise ServiceValidationError(translation_domain=DOMAIN, translation_key="remove_self")
+            if value not in {u["id"] for u in await client.users(data[CONF_PLANT_ID])}:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN, translation_key="unknown_user", translation_placeholders={"id": value})
             await client.remove_user(data[CONF_PLANT_ID], value)
     except EliotAuthError as err:
         raise HomeAssistantError(translation_domain=DOMAIN, translation_key="account_rejected") from err
@@ -81,11 +87,12 @@ def async_register_services(hass: HomeAssistant) -> None:
     async def remove_user(call: ServiceCall) -> None:
         await _run(hass, call, SERVICE_REMOVE_USER, str(call.data[ATTR_USER_ID]).strip())
 
-    hass.services.async_register(DOMAIN, SERVICE_INVITE, invite, schema=vol.Schema({
+    # admin only: inviting and removing people changes who may open the doors
+    async_register_admin_service(hass, DOMAIN, SERVICE_INVITE, invite, schema=vol.Schema({
         vol.Required(ATTR_EMAIL): vol.Email(),
         vol.Optional(ATTR_CONFIG_ENTRY): cv.string,
     }))
-    hass.services.async_register(DOMAIN, SERVICE_REMOVE_USER, remove_user, schema=vol.Schema({
-        vol.Required(ATTR_USER_ID): cv.string,
+    async_register_admin_service(hass, DOMAIN, SERVICE_REMOVE_USER, remove_user, schema=vol.Schema({
+        vol.Required(ATTR_USER_ID): vol.All(cv.string, vol.Strip, vol.Match(r"^[0-9]+\Z")),
         vol.Optional(ATTR_CONFIG_ENTRY): cv.string,
     }))
