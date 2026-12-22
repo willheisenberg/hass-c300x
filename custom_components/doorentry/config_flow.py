@@ -188,6 +188,9 @@ class DoorEntryConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return self.async_show_menu(step_id="reconfigure", menu_options=["reconfigure_host", "reconfigure_account"])
+
+    async def async_step_reconfigure_host(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Change the gateway address (e.g. new DHCP lease)."""
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
@@ -197,8 +200,45 @@ class DoorEntryConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_update_reload_and_abort(entry, data=data)
             errors["base"] = error
         return self.async_show_form(
-            step_id="reconfigure",
+            step_id="reconfigure_host",
             data_schema=vol.Schema({vol.Required(CONF_HOST, default=entry.data[CONF_HOST]): str}),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure_account(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Keep the Door Entry account with its password: user list and invitations, automatic renewal.
+
+        No new certificate: only sign-in and the installation of this gateway.
+        """
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            if not (error := await self._login({**user_input, CONF_REMEMBER: True})):
+                plant_id = None
+                try:
+                    for candidate in self._plants:
+                        if await self._client.gateway_id(candidate) == entry.data[CONF_GATEWAY_ID]:
+                            plant_id = candidate
+                            break
+                except EliotError as err:
+                    _LOGGER.warning("Could not read the installations: %s", err)
+                    error = "cannot_connect"
+                if plant_id:
+                    return self.async_update_reload_and_abort(entry, data={
+                        **entry.data,
+                        CONF_EMAIL: user_input[CONF_EMAIL].strip(),
+                        CONF_PASSWORD: user_input[CONF_PASSWORD],
+                        CONF_PLANT_ID: plant_id,
+                    })
+                error = error or "wrong_plant"
+            errors["base"] = error
+        return self.async_show_form(
+            step_id="reconfigure_account",
+            data_schema=vol.Schema({
+                vol.Required(CONF_EMAIL, default=entry.data.get(CONF_EMAIL, "")): str,
+                vol.Required(CONF_PASSWORD): str,
+            }),
+            description_placeholders={"gateway_id": entry.data[CONF_GATEWAY_ID]},
             errors=errors,
         )
 

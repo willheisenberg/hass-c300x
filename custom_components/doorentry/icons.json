@@ -1,20 +1,55 @@
 {
   "entity": {
     "binary_sensor": {
-      "ringing": {"default": "mdi:bell-ring", "state": {"off": "mdi:bell-outline"}},
-      "call": {"default": "mdi:phone-in-talk", "state": {"off": "mdi:phone-hangup"}}
+      "ringing": {
+        "default": "mdi:bell-ring",
+        "state": {
+          "off": "mdi:bell-outline"
+        }
+      },
+      "call": {
+        "default": "mdi:phone-in-talk",
+        "state": {
+          "off": "mdi:phone-hangup"
+        }
+      }
     },
     "button": {
-      "open_door": {"default": "mdi:door-open"},
-      "open_lock": {"default": "mdi:lock-open-variant"},
-      "stair_light": {"default": "mdi:stairs"},
-      "refresh_image": {"default": "mdi:camera-retake"}
+      "open_door": {
+        "default": "mdi:door-open"
+      },
+      "open_lock": {
+        "default": "mdi:lock-open-variant"
+      },
+      "stair_light": {
+        "default": "mdi:stairs"
+      },
+      "refresh_image": {
+        "default": "mdi:camera-retake"
+      }
     },
     "event": {
-      "door": {"default": "mdi:door"}
+      "door": {
+        "default": "mdi:door"
+      }
     },
     "media_player": {
-      "speaker": {"default": "mdi:bullhorn"}
+      "speaker": {
+        "default": "mdi:bullhorn"
+      }
+    },
+    "sensor": {
+      "access": {
+        "default": "mdi:account-group"
+      }
+    }
+  },
+  "services": {
+    "invite": {
+      "service": "mdi:account-plus"
+    },
+    "remove_user": {
+      "service": "mdi:account-remove"
     }
   }
 }

@@ -1,0 +1,24 @@
+invite:
+  fields:
+    email:
+      required: true
+      example: flatmate@example.com
+      selector:
+        text:
+          type: email
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: doorentry
+
+remove_user:
+  fields:
+    user_id:
+      required: true
+      example: "1234567"
+      selector:
+        text:
+    config_entry_id:
+      selector:
+        config_entry:
+          integration: doorentry

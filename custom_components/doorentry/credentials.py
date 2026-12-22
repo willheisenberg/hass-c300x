@@ -41,11 +41,12 @@ async def async_fetch_credentials(
         gateway_id = await client.gateway_id(plant_id)
         gateway = await client.gateway(plant_id, gateway_id)
         accounts = await client.sip_accounts(plant_id, gateway_id)
-        # Reusing an existing account with a new key is what was validated on a real gateway
+        # Home Assistant's own account, never a phone's: a new certificate for a phone's account
+        # could replace the one of the phone. Re-authentication keeps the account of the entry.
         names = list(accounts)
         account = next(
             (a for a in names if a == prefer_account),
-            next((a for a in names if f"-{DEVICE_ID}@" in a), names[0] if names else None),
+            next((a for a in names if f"-{DEVICE_ID}@" in a), None),
         )
         if account is None:
             account = await client.create_sip_account(gateway_id, client.email, DEVICE_ID)

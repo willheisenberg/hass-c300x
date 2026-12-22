@@ -155,3 +155,28 @@ class EliotClient:
         _, data = await self._request("POST", "/eliot/users/cert/signcert",
                                       body={"CommonName": sip_account, "CSR": csr_pem})
         return unzip_certificate(data)
+
+    # Who may use the installation (same routes as the app's user screen, docs/api_endpoints.md §3.2, §11.2)
+
+    async def users(self, plant_id: str) -> list[dict[str, str]]:
+        """Everybody with access: id, email, name."""
+        users = await self._json("GET", f"/eliot/plants/{plant_id}/users")
+        return [
+            {
+                "id": str(u.get("id", "")),
+                "email": u.get("Email") or u.get("username") or "",
+                "name": f"{u.get('Name') or ''} {u.get('Surname') or ''}".strip(),
+            }
+            for u in users or []
+        ]
+
+    async def own_id(self) -> str:
+        user = await self._json("GET", "/eliot/user")
+        return str((user or {}).get("id", ""))
+
+    async def invite(self, plant_id: str, email: str) -> None:
+        """The cloud emails an invitation; it is accepted in the app with an own account."""
+        await self._request("POST", f"/eliot/plants/{plant_id}/invitations", body={"Email": email})
+
+    async def remove_user(self, plant_id: str, user_id: str) -> None:
+        await self._request("DELETE", f"/eliot/plants/{plant_id}/users/{user_id}")

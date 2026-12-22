@@ -38,9 +38,24 @@
         }
       },
       "reconfigure": {
+        "title": "Reconfigurer",
+        "menu_options": {
+          "reconfigure_host": "Adresse de la passerelle",
+          "reconfigure_account": "Compte cloud"
+        }
+      },
+      "reconfigure_host": {
         "title": "Adresse de la passerelle",
         "data": {
           "host": "Hôte"
+        }
+      },
+      "reconfigure_account": {
+        "title": "Compte cloud",
+        "description": "Conserver le compte Door Entry et son mot de passe dans Home Assistant (installation de la passerelle {gateway_id}). Le capteur « Accès » montre alors qui peut utiliser l'installation, les actions « Inviter » et « Retirer l'accès » fonctionnent et le certificat est renouvelé automatiquement. Aucun nouveau certificat n'est demandé.",
+        "data": {
+          "email": "E-mail",
+          "password": "Mot de passe"
         }
       }
     },
@@ -50,7 +65,8 @@
       "no_plant": "Aucune installation sur ce compte.",
       "invalid_open_password": "La passerelle a refusé le mot de passe OpenWebNet.",
       "cannot_connect_local": "Impossible de joindre la passerelle sur le port 20000.",
-      "cannot_connect_sip": "La passerelle a refusé la connexion SIP (port 5061)."
+      "cannot_connect_sip": "La passerelle a refusé la connexion SIP (port 5061).",
+      "wrong_plant": "Ce compte n'a pas accès à l'installation de cette passerelle."
     },
     "abort": {
       "already_configured": "Cette passerelle est déjà configurée.",
@@ -152,6 +168,12 @@
       "speaker": {
         "name": "Haut-parleur"
       }
+    },
+    "sensor": {
+      "access": {
+        "name": "Accès",
+        "unit_of_measurement": "Personnes"
+      }
     }
   },
   "exceptions": {
@@ -181,6 +203,18 @@
     },
     "not_ringing": {
       "message": "Impossible de décrocher : {error}"
+    },
+    "no_account": {
+      "message": "Aucun compte Door Entry avec mot de passe enregistré (intégration → Reconfigurer → Compte cloud)."
+    },
+    "remove_self": {
+      "message": "C'est le compte de Home Assistant lui-même : il se bloquerait."
+    },
+    "account_rejected": {
+      "message": "Le cloud BTicino a refusé le mot de passe enregistré."
+    },
+    "cloud_failed": {
+      "message": "Le cloud BTicino a refusé l'action : {error}"
     }
   },
   "issues": {
@@ -192,6 +226,36 @@
             "title": "Renouveler le certificat SIP",
             "description": "Le certificat qu'utilise Home Assistant pour dialoguer avec la passerelle expire le {date}. Ensuite, la porte, la caméra et le haut-parleur ne fonctionneront plus.\n\nConfirmez pour vous reconnecter à votre compte Door Entry : un nouveau certificat sera demandé. Cochez « Mémoriser le mot de passe » pour qu'il soit renouvelé automatiquement la prochaine fois."
           }
+        }
+      }
+    }
+  },
+  "services": {
+    "invite": {
+      "name": "Inviter",
+      "description": "Invite quelqu'un à l'installation par e-mail, comme l'application. La personne l'accepte dans l'application avec son propre compte.",
+      "fields": {
+        "email": {
+          "name": "E-mail",
+          "description": "Adresse e-mail de la personne."
+        },
+        "config_entry_id": {
+          "name": "Entrée d'intégration",
+          "description": "Seulement avec plusieurs installations."
+        }
+      }
+    },
+    "remove_user": {
+      "name": "Retirer l'accès",
+      "description": "Retire une personne de l'installation (id de l'attribut « users » du capteur « Accès »).",
+      "fields": {
+        "user_id": {
+          "name": "Id utilisateur",
+          "description": "Id de la personne dans la liste du capteur « Accès »."
+        },
+        "config_entry_id": {
+          "name": "Entrée d'intégration",
+          "description": "Seulement avec plusieurs installations."
         }
       }
     }

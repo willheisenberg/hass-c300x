@@ -92,6 +92,17 @@ async def test_creates_account_when_none(hass: HomeAssistant, eliot, local_ok) -
     assert result["data"][CONF_SIP_PASSWORD] == "pw-new"
 
 
+async def test_never_borrows_a_phone_account(hass: HomeAssistant, eliot, local_ok) -> None:
+    """Only the phones' accounts exist: Home Assistant gets its own one."""
+    eliot.sip_accounts.side_effect = [{"phone@x": "pw-phone"}, {"phone@x": "pw-phone", "new@x": "pw-new"}]
+    eliot.create_sip_account.return_value = "new@x"
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], LOGIN)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {CONF_HOST: "192.0.2.10"})
+    assert result["data"][CONF_SIP_ACCOUNT] == "new@x"
+    eliot.sign_certificate.assert_awaited_once_with("new@x", "CSR")
+
+
 async def test_invalid_auth(hass: HomeAssistant, eliot) -> None:
     eliot.login.side_effect = EliotAuthError("HTTP 401")
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
@@ -136,6 +147,8 @@ async def test_reauth(hass: HomeAssistant, eliot, local_ok, config_entry) -> Non
 async def test_reconfigure(hass: HomeAssistant, local_ok, config_entry) -> None:
     config_entry.add_to_hass(hass)
     result = await config_entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.MENU
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "reconfigure_host"})
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {CONF_HOST: "192.0.2.99"})
     assert result["reason"] == "reconfigure_successful"
     assert config_entry.data[CONF_HOST] == "192.0.2.99"
@@ -164,3 +177,32 @@ async def test_options_names(hass: HomeAssistant, config_entry) -> None:
     result = await hass.config_entries.options.async_configure(result["flow_id"], options)
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert config_entry.options[CONF_NAMES] == "21=Haustür, 30=Tor 1"
+
+
+async def test_reconfigure_account_keeps_the_certificate(hass: HomeAssistant, eliot, config_entry) -> None:
+    """Storing the account signs in and finds the installation of this gateway, nothing more."""
+    config_entry.add_to_hass(hass)
+    eliot.plants.return_value = {"41": "Other", "42": "Maison"}
+    eliot.gateway_id.side_effect = lambda plant: GATEWAY_ID if plant == "42" else "999"
+    cert = config_entry.data["certificate"]
+    result = await config_entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "reconfigure_account"})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_EMAIL: "me@example.com", CONF_PASSWORD: "pw"})
+    assert result["reason"] == "reconfigure_successful"
+    assert config_entry.data[CONF_EMAIL] == "me@example.com"
+    assert config_entry.data[CONF_PASSWORD] == "pw"
+    assert config_entry.data["plant_id"] == "42"
+    assert config_entry.data["certificate"] == cert
+    eliot.sign_certificate.assert_not_awaited()
+
+
+async def test_reconfigure_account_of_another_installation(hass: HomeAssistant, eliot, config_entry) -> None:
+    config_entry.add_to_hass(hass)
+    eliot.gateway_id.return_value = "999"
+    result = await config_entry.start_reconfigure_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "reconfigure_account"})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_EMAIL: "me@example.com", CONF_PASSWORD: "pw"})
+    assert result["errors"] == {"base": "wrong_plant"}
+    assert CONF_PASSWORD not in config_entry.data

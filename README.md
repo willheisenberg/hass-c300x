@@ -141,7 +141,17 @@ Entity IDs depend on your device and station names: check them in *Settings → 
 3. *Settings → Devices & services → Add integration → BTicino Classe 300X*.
 4. Sign in with your **Door Entry** app account, pick the installation, then check the gateway's local IP address. Give it a fixed lease in your router or DHCP server.
 
-The integration reuses the installation's existing SIP account (the app's one) with a new private key. It only creates one if there is none.
+The integration creates its own SIP account on the installation ("Home Assistant", next to the phones) and gets a certificate for it. It never takes a phone's account: a new certificate for it could replace the phone's one. The installation has a limit on devices (cloud error 461).
+
+### Users and invitations
+
+With the account password stored (**Remember the password** at setup, or later *Reconfigure → Cloud account*, which requests no new certificate):
+
+- The **Access** sensor (diagnostic) shows how many people may use the installation; the `users` attribute lists them (id, email, name). It is updated every 6 hours. BTicino advises checking it for unknown users. The list is not written to the history database.
+- The **Invite** action (`doorentry.invite`) sends an invitation by email, like the app. The person accepts it in the *DoorEntry for HOMETOUCH* app with their own account.
+- The **Remove access** action (`doorentry.remove_user`) takes a person's access away, by the id from the list. Home Assistant's own account cannot be removed.
+
+Accounts of the *DoorEntry for HOMETOUCH* app sign in as that app (the cloud answers the Classe 300X app's sign-in with code 211).
 
 ### Certificate renewal
 
@@ -172,7 +182,7 @@ The SIP certificate signed by the cloud is valid for about 2 years.
 - A door station refuses local calls while it rings (about 30 s). Without the cloud connection there is no video and no answering during that time.
 - Through the cloud, opening and calls take about 2 s longer. While the bus connection is down the cloud is used right away; otherwise the gateway is given up after 2 s.
 - The gateway ends every call to a door station after 60 s, even while talking, like in the app.
-- Not field-tested: the stair light and SIP account creation (for installations that have none).
+- Not field-tested: the stair light and Home Assistant's own SIP account.
 
 ## Development
 

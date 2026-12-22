@@ -38,9 +38,24 @@
         }
       },
       "reconfigure": {
+        "title": "Reconfigure",
+        "menu_options": {
+          "reconfigure_host": "Gateway address",
+          "reconfigure_account": "Cloud account"
+        }
+      },
+      "reconfigure_host": {
         "title": "Gateway address",
         "data": {
           "host": "Host"
+        }
+      },
+      "reconfigure_account": {
+        "title": "Cloud account",
+        "description": "Keep the Door Entry account with its password in Home Assistant (installation of gateway {gateway_id}). The \"Access\" sensor then shows who may use the installation, the \"Invite\" and \"Remove access\" actions work, and the certificate is renewed automatically. No new certificate is requested.",
+        "data": {
+          "email": "Email",
+          "password": "Password"
         }
       }
     },
@@ -50,7 +65,8 @@
       "no_plant": "No installation in this account.",
       "invalid_open_password": "The gateway refused the OpenWebNet password.",
       "cannot_connect_local": "Cannot reach the gateway on port 20000.",
-      "cannot_connect_sip": "The gateway refused the SIP connection (port 5061)."
+      "cannot_connect_sip": "The gateway refused the SIP connection (port 5061).",
+      "wrong_plant": "This account has no access to the installation of this gateway."
     },
     "abort": {
       "already_configured": "This gateway is already configured.",
@@ -152,6 +168,12 @@
       "speaker": {
         "name": "Speaker"
       }
+    },
+    "sensor": {
+      "access": {
+        "name": "Access",
+        "unit_of_measurement": "People"
+      }
     }
   },
   "exceptions": {
@@ -181,6 +203,18 @@
     },
     "not_ringing": {
       "message": "Cannot answer: {error}"
+    },
+    "no_account": {
+      "message": "No Door Entry account with password stored (integration → Reconfigure → Cloud account)."
+    },
+    "remove_self": {
+      "message": "That is Home Assistant's own account: it would lock itself out."
+    },
+    "account_rejected": {
+      "message": "The BTicino cloud rejected the stored password."
+    },
+    "cloud_failed": {
+      "message": "The BTicino cloud refused the action: {error}"
     }
   },
   "issues": {
@@ -192,6 +226,36 @@
             "title": "Renew the SIP certificate",
             "description": "The certificate used by Home Assistant to talk to the gateway expires on {date}. After that, the door, camera and speaker will stop working.\n\nConfirm to sign in to your Door Entry account again: a new certificate will be requested. Tick \"Remember the password\" to have it renewed automatically next time."
           }
+        }
+      }
+    }
+  },
+  "services": {
+    "invite": {
+      "name": "Invite",
+      "description": "Invites someone to the installation by email, like the app. They accept it in the app with their own account.",
+      "fields": {
+        "email": {
+          "name": "Email",
+          "description": "Email address of the person."
+        },
+        "config_entry_id": {
+          "name": "Integration entry",
+          "description": "Only needed with several installations."
+        }
+      }
+    },
+    "remove_user": {
+      "name": "Remove access",
+      "description": "Removes a person from the installation (id from the \"users\" attribute of the \"Access\" sensor).",
+      "fields": {
+        "user_id": {
+          "name": "User id",
+          "description": "Id of the person in the list of the \"Access\" sensor."
+        },
+        "config_entry_id": {
+          "name": "Integration entry",
+          "description": "Only needed with several installations."
         }
       }
     }

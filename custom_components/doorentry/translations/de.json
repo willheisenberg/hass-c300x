@@ -38,9 +38,24 @@
         }
       },
       "reconfigure": {
+        "title": "Neu konfigurieren",
+        "menu_options": {
+          "reconfigure_host": "Gateway-Adresse",
+          "reconfigure_account": "Cloud-Konto"
+        }
+      },
+      "reconfigure_host": {
         "title": "Gateway-Adresse",
         "data": {
           "host": "Host"
+        }
+      },
+      "reconfigure_account": {
+        "title": "Cloud-Konto",
+        "description": "Door-Entry-Konto mit Passwort in Home Assistant speichern (Anlage mit Gateway {gateway_id}). Damit zeigt der Sensor „Zugriff“, wer die Anlage nutzen darf, die Aktionen „Einladen“ und „Zugriff entziehen“ funktionieren, und das Zertifikat wird automatisch erneuert. Es wird kein neues Zertifikat angefordert.",
+        "data": {
+          "email": "E-Mail",
+          "password": "Passwort"
         }
       }
     },
@@ -50,7 +65,8 @@
       "no_plant": "In diesem Konto gibt es keine Anlage.",
       "invalid_open_password": "Das Gateway hat das OpenWebNet-Passwort abgelehnt.",
       "cannot_connect_local": "Das Gateway ist auf Port 20000 nicht erreichbar.",
-      "cannot_connect_sip": "Das Gateway hat die SIP-Verbindung abgelehnt (Port 5061)."
+      "cannot_connect_sip": "Das Gateway hat die SIP-Verbindung abgelehnt (Port 5061).",
+      "wrong_plant": "Dieses Konto hat keinen Zugriff auf die Anlage dieses Gateways."
     },
     "abort": {
       "already_configured": "Dieses Gateway ist bereits eingerichtet.",
@@ -152,6 +168,12 @@
       "speaker": {
         "name": "Lautsprecher"
       }
+    },
+    "sensor": {
+      "access": {
+        "name": "Zugriff",
+        "unit_of_measurement": "Personen"
+      }
     }
   },
   "exceptions": {
@@ -181,6 +203,18 @@
     },
     "not_ringing": {
       "message": "Abnehmen nicht möglich: {error}"
+    },
+    "no_account": {
+      "message": "Kein Door-Entry-Konto mit Passwort hinterlegt (Integration → Neu konfigurieren → Cloud-Konto)."
+    },
+    "remove_self": {
+      "message": "Das ist das Konto von Home Assistant selbst: Es würde sich aussperren."
+    },
+    "account_rejected": {
+      "message": "Die BTicino-Cloud hat das gespeicherte Passwort abgelehnt."
+    },
+    "cloud_failed": {
+      "message": "Die BTicino-Cloud hat die Aktion abgelehnt: {error}"
     }
   },
   "issues": {
@@ -192,6 +226,36 @@
             "title": "SIP-Zertifikat erneuern",
             "description": "Das Zertifikat, mit dem Home Assistant mit dem Gateway spricht, läuft am {date} ab. Danach funktionieren Tür, Kamera und Lautsprecher nicht mehr.\n\nBestätige, um dich erneut bei deinem Door-Entry-Konto anzumelden: Es wird ein neues Zertifikat angefordert. Hake „Passwort merken“ an, damit es beim nächsten Mal automatisch erneuert wird."
           }
+        }
+      }
+    }
+  },
+  "services": {
+    "invite": {
+      "name": "Einladen",
+      "description": "Lädt jemanden per E-Mail zur Anlage ein, wie in der App. Die Person nimmt die Einladung mit einem eigenen Konto in der App an.",
+      "fields": {
+        "email": {
+          "name": "E-Mail",
+          "description": "E-Mail-Adresse der Person."
+        },
+        "config_entry_id": {
+          "name": "Integrationseintrag",
+          "description": "Nur nötig bei mehreren Anlagen."
+        }
+      }
+    },
+    "remove_user": {
+      "name": "Zugriff entziehen",
+      "description": "Entfernt eine Person aus der Anlage (ID aus dem Attribut „users“ des Sensors „Zugriff“).",
+      "fields": {
+        "user_id": {
+          "name": "Benutzer-ID",
+          "description": "ID der Person aus der Liste des Sensors „Zugriff“."
+        },
+        "config_entry_id": {
+          "name": "Integrationseintrag",
+          "description": "Nur nötig bei mehreren Anlagen."
         }
       }
     }

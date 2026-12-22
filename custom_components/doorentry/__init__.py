@@ -23,6 +23,7 @@ from homeassistant.helpers.event import async_call_later, async_track_time_inter
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
+from .accounts import async_register_services
 from .const import (
     CONF_CA,
     CONF_CERT,
@@ -63,6 +64,7 @@ PLATFORMS = [
     Platform.CAMERA,
     Platform.EVENT,
     Platform.MEDIA_PLAYER,
+    Platform.SENSOR,
 ]
 
 type DoorEntryConfigEntry = ConfigEntry[DoorGateway]
@@ -80,6 +82,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     if "frontend" in hass.config.components:
         mtime = await hass.async_add_executor_job(lambda: int(CARD_FILE.stat().st_mtime))
         add_extra_js_url(hass, f"{CARD_URL}?v={mtime}")
+    async_register_services(hass)
     return True
 
 
