@@ -285,7 +285,12 @@ async def _async_setup_images(hass: HomeAssistant, entry: DoorEntryConfigEntry, 
             _LOGGER.debug("No new image of %s, trying again in %d min", missing, IMAGE_RETRY // 60)
             retry.append(async_call_later(hass, IMAGE_RETRY, partial(_refresh, stations=missing)))
 
-    entry.async_on_unload(lambda: [cancel() for cancel in retry])
+    @callback
+    def _cancel_retry() -> None:  # returns None: Home Assistant would await any other result
+        for cancel in retry:
+            cancel()
+
+    entry.async_on_unload(_cancel_retry)
 
     entry.async_on_unload(async_track_time_interval(
         hass, _refresh, dt.timedelta(minutes=interval), name=f"{DOMAIN} image refresh", cancel_on_shutdown=True))

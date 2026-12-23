@@ -1148,3 +1148,23 @@ async def test_no_new_call_right_after_an_answered_call(
             async with gateway.live("212"):
                 pass
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_options_can_change_while_an_image_retry_is_pending(
+    hass: HomeAssistant, certificate, mock_gateway,
+) -> None:
+    """Seen on 2026-12-23: the default station does not exist everywhere; its retry broke the reload."""
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    from custom_components.doorentry import FIRST_IMAGE_DELAY
+
+    options = {"devaddr": "20", "image_from": "00:00", "image_until": "00:00"}
+    entry = MockConfigEntry(domain=DOMAIN, unique_id=GATEWAY_ID, data=entry_data(*certificate), options=options)
+    with patch("custom_components.doorentry.gateway.DoorGateway.refresh_images", AsyncMock(return_value=["20"])):
+        await _setup(hass, entry)
+        async_fire_time_changed(hass, dt.datetime.now(dt.UTC) + dt.timedelta(seconds=FIRST_IMAGE_DELAY + 1))
+        await hass.async_block_till_done()
+        hass.config_entries.async_update_entry(entry, options={**options, "devaddr": "210"})
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.LOADED
+        assert await hass.config_entries.async_unload(entry.entry_id)
