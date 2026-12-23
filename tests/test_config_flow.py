@@ -38,7 +38,7 @@ def eliot():
         client.gateway.return_value = {"PswOpen": "12345", "IpAddress": "192.0.2.10"}
         client.sip_accounts.return_value = {"other@x": "pw-other", ACCOUNT: "pw-ha"}
         client.sign_certificate.return_value = ("CERT", "CA")
-        with patch("custom_components.doorentry.credentials.generate_key_and_csr", return_value=("KEY", "CSR")):
+        with patch("custom_components.doorentry.provision.generate_key_and_csr", return_value=("KEY", "CSR")):
             yield client
 
 
