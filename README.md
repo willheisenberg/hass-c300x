@@ -47,8 +47,8 @@ Found as above on a real installation (German names, so German entity IDs):
 | Bus address | What it is | Option |
 |---|---|---|
 | 210 | Front door station (main), its lock opens the front door | *Door stations*, *Locks* |
-| 21 | Gate 1 station, its lock opens the gate's pedestrian door | *Door stations*, *Locks only after a ring* |
-| 22 | Gate 2 station, same | *Door stations*, *Locks only after a ring* |
+| 21 | Gate 1 station, its lock opens the gate's pedestrian door | *Door stations*, *Locks* |
+| 22 | Gate 2 station, same | *Door stations*, *Locks* |
 | 212 | Elevator station, its "lock" calls the elevator | *Door stations*, *Locks* |
 | 230 | Gate 1, whole gate | *Locks* |
 | 231 | Gate 2, whole gate | *Locks* |
@@ -56,14 +56,13 @@ Found as above on a real installation (German names, so German entity IDs):
 Options:
 
 ```text
-Door stations:             210, 21, 22, 212
-Locks:                     210, 230, 231, 212
-Locks only after a ring:   21, 22
-Names:                     21=Tor 1, 22=Tor 2, 210=Haustür, 212=Fahrstuhl
+Door stations:       210, 21, 22, 212
+Locks:               210, 230, 231, 212, 21, 22
+Names:               21=Tor 1, 22=Tor 2, 210=Haustür, 212=Fahrstuhl
 ```
 
-The pedestrian doors 21 and 22 only open while their gate station rings or talks, so they are not
-in *Locks* but in *Locks only after a ring*. The lock of the main station (210) is the *Open door* button.
+The pedestrian doors 21 and 22 open without a ring as well (seen on 23-12-2026, with
+and without a live view), so they are in *Locks* like the others. The lock of the main station (210) is the *Open door* button.
 One card per station, each with its own buttons:
 
 ```yaml
@@ -115,7 +114,7 @@ One card per station, each with its own buttons:
 
 While a door station rings, its camera shows the visitor without answering: the indoor units and the phones keep ringing. **Answer** takes the call. The others stop ringing, and the speaker and the live view now talk to the visitor. **Hang up** ends the call.
 
-Some locks only open during a call with their door station, for example the pedestrian door of a gate station. Its address is the station's own. List these locks under *Locks only after a ring*. Their buttons are unavailable while that station does not ring or talk.
+Some installations may have locks that only open during a call with their door station. List these locks under *Locks only after a ring*. Their buttons are unavailable while that station does not ring or talk.
 
 A cloud ring that the bus does not confirm is ignored while the bus connection is up: no event, no answer, no video. The cloud INVITE alone is not authenticated.
 

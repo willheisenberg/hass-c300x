@@ -16,7 +16,8 @@ from custom_components.doorentry.eliot import EliotAuthError
 
 from .conftest import GATEWAY_ID, entry_data
 
-USERS = [{"id": "1", "email": "me@example.com", "name": "Me"}, {"id": "2", "email": "flat@example.com", "name": "Flat"}]
+USERS = [{"id": "1", "email": "User@example.com", "name": "Me"},
+         {"id": "2", "email": "flat@example.com", "name": "Flat"}]
 
 
 @pytest.fixture
@@ -24,7 +25,6 @@ def cloud():
     with patch("custom_components.doorentry.accounts.EliotClient", autospec=True) as cls:
         client = cls.return_value
         client.users.return_value = list(USERS)
-        client.own_id.return_value = "1"
         yield client
 
 
@@ -92,6 +92,15 @@ async def test_remove_refuses_the_own_account(hass: HomeAssistant, certificate, 
     await _setup(hass, certificate)
     with pytest.raises(ServiceValidationError):
         await hass.services.async_call(DOMAIN, "remove_user", {"user_id": "1"}, blocking=True)
+    cloud.remove_user.assert_not_awaited()
+
+
+async def test_remove_refuses_while_the_own_account_is_unknown(
+        hass: HomeAssistant, certificate, mock_gateway, cloud) -> None:
+    await _setup(hass, certificate)
+    cloud.users.return_value = [USERS[1]]
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call(DOMAIN, "remove_user", {"user_id": "2"}, blocking=True)
     cloud.remove_user.assert_not_awaited()
 
 

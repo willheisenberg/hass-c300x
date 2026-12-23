@@ -61,11 +61,14 @@ async def _run(hass: HomeAssistant, call: ServiceCall, action: str, value: str) 
         if action == SERVICE_INVITE:
             await client.invite(data[CONF_PLANT_ID], value)
         else:
-            # fail closed: only a listed user, never our own account (an unknown own id refuses too)
-            own = await client.own_id()
-            if not own or value == own:
+            # fail closed: only a listed user, never our own account. That one is known by its address
+            # (GET /eliot/user came without an id, 23-12-2026); not in the list: refuse too
+            users = await client.users(data[CONF_PLANT_ID])
+            email = data[CONF_EMAIL].strip().lower()
+            own = [u["id"] for u in users if u["email"].strip().lower() == email]
+            if not own or value in own:
                 raise ServiceValidationError(translation_domain=DOMAIN, translation_key="remove_self")
-            if value not in {u["id"] for u in await client.users(data[CONF_PLANT_ID])}:
+            if value not in [u["id"] for u in users]:
                 raise ServiceValidationError(
                     translation_domain=DOMAIN, translation_key="unknown_user", translation_placeholders={"id": value})
             await client.remove_user(data[CONF_PLANT_ID], value)

@@ -170,13 +170,6 @@ class EliotClient:
             for u in users or []
         ]
 
-    async def own_id(self) -> str:
-        user = await self._json("GET", "/eliot/user")
-        own = str((user or {}).get("id") or "")
-        if not own:
-            raise EliotError("No id of the signed-in user")
-        return own
-
     async def invite(self, plant_id: str, email: str) -> None:
         """The cloud emails an invitation; it is accepted in the app with an own account."""
         await self._request("POST", f"/eliot/plants/{plant_id}/invitations", body={"Email": email})

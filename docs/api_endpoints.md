@@ -476,6 +476,9 @@ or via a registered SIP client (see `device_actions.md`).
 }
 ```
 
+Seen on a HOMETOUCH account (project MHT, 23-12-2026): the answer has no usable `id`. Find the own
+account in `/eliot/plants/{plantId}/users` by its email address instead.
+
 `Agreement` is wrongly read via `optInt("Address")` (`C3897s.java:264`). This is an app bug with
 no consequence for Home Assistant.
 
