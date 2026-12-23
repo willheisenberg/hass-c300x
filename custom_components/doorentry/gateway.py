@@ -81,11 +81,12 @@ class DoorGateway:
         ssl_context: ssl.SSLContext,
         password: str,
         devaddr: str,
-        ffmpeg: str,
+        ffmpeg: str | None = None,
         sip_password: str | None = None,
         sip_ha1: str | None = None,
         record_dir: str | None = None,
         stations: list[str] | None = None,
+        decoder_factory: Callable[[], JpegDecoder] | None = None,
     ) -> None:
         self.host = host
         self.gateway_id = gateway_id
@@ -95,6 +96,8 @@ class DoorGateway:
         self.stations = [devaddr, *(s for s in stations or [] if s != devaddr)]
         self._ssl = ssl_context
         self._ffmpeg = ffmpeg
+        # H264 -> JPEG: ffmpeg by default; the Kodi add-on passes its own (no ffmpeg program there)
+        self._decoder_factory = decoder_factory
         self.monitor = OpenWebNetMonitor(host, password)
         self.monitor.add_listener(self._on_monitor_event)
         self.monitor.add_state_listener(self._notify_state)
@@ -337,6 +340,14 @@ class DoorGateway:
 
     # -- video while ringing -----------------------------------------------------------------------
 
+    def make_decoder(self) -> JpegDecoder:
+        """A new H264 -> JPEG decoder (start/feed/latest/frame_ready/stop)."""
+        if self._decoder_factory is not None:
+            return self._decoder_factory()
+        if not self._ffmpeg:
+            raise RuntimeError("No ffmpeg and no decoder factory")
+        return JpegDecoder(self._ffmpeg)
+
     @property
     def early_video(self) -> bool:
         """The door station video of the ringing call is being received (nobody answered)."""
@@ -352,7 +363,7 @@ class DoorGateway:
             if answer is None:
                 _LOGGER.debug("Ring INVITE has no usable video, no early media")
                 return
-            decoder = JpegDecoder(self._ffmpeg)
+            decoder = self.make_decoder()
             await decoder.start()
             early.video.add_listener(decoder.feed)
             self._early = (call.call_id, early, decoder)
@@ -579,8 +590,9 @@ class DoorGateway:
     async def session(self, station: str | None = None, quiet: bool = False) -> AsyncIterator[DoorCall]:
         """Use the call to the door station (the main one by default), starting it if needed.
 
-        An idle call to another station (lingering) is ended first. Raises :class:`~.sip.SipBusy`
-        while the door station is ringing or while someone uses the call to another station.
+        An idle call to another station (lingering), or a quiet one (image refresh) when this one is
+        not quiet, is ended first. Raises :class:`~.sip.SipBusy` while the door station is ringing or
+        while someone uses the call to another station.
         """
         station = station or self.devaddr
         async with self._lock:
@@ -588,7 +600,7 @@ class DoorGateway:
                 self._linger.cancel()
                 self._linger = None
             if self.in_call and self._call.devaddr != station:
-                if self._users:
+                if self._users and not (self._quiet_call and not quiet):  # an image refresh gives way
                     raise SipBusy(f"In use by door station {self._call.devaddr}")
                 await self._end_call_locked()
             if not self.in_call:
@@ -606,7 +618,7 @@ class DoorGateway:
         finally:
             self._users -= 1
             if self._users == 0 and not call.ended.is_set():
-                self._linger = asyncio.create_task(self._hangup_after(CALL_LINGER))
+                self._linger = asyncio.create_task(self._hangup_after(CALL_LINGER, call))
                 self._notify()
 
     async def _start_call(self, station: str) -> None:
@@ -628,7 +640,7 @@ class DoorGateway:
                 raise
             self.target_user = user
             break
-        decoder = JpegDecoder(self._ffmpeg)
+        decoder = self.make_decoder()
         await decoder.start()
         call.add_video_listener(decoder.feed)
         self._conn, self._call, self._decoder = conn, call, decoder
@@ -663,13 +675,23 @@ class DoorGateway:
             self._quiet_call = False
         self._notify()
 
-    async def _hangup_after(self, delay: float) -> None:
+    async def _hangup_after(self, delay: float, call: DoorCall) -> None:
+        """Ends ``call`` if it is still up and unused by then (not a call that took over the line)."""
         await asyncio.sleep(delay)
-        await self.hangup()
+        async with self._lock:
+            if self._call is call and not self._users:
+                await self._end_call_locked()
 
     async def hangup(self) -> None:
         async with self._lock:
             await self._end_call_locked()
+
+    async def _hangup_refresh(self) -> None:
+        """End the image refresh's call, decided under the lock: a live view may have just taken the
+        line over (seen 23-12-2026: the refresh hung up the live view's fresh call)."""
+        async with self._lock:
+            if self.in_call and self._quiet_call and not self._users:
+                await self._end_call_locked()
 
     async def _end_call_locked(self) -> None:
         watchdog, self._watchdog = self._watchdog, None
@@ -735,8 +757,7 @@ class DoorGateway:
             except (SipError, ssl.SSLError, OSError, TimeoutError) as err:
                 _LOGGER.debug("Image refresh of door station %s failed: %r", station, err)
                 image = None
-            if not self._users:  # nobody started watching meanwhile: do not let the call linger
-                await self.hangup()
+            await self._hangup_refresh()  # nobody started watching meanwhile: do not let the call linger
             if image is None:
                 missing.append(station)
         return missing
@@ -768,12 +789,14 @@ class DoorGateway:
         return decoder.latest if live() else None
 
     @contextlib.asynccontextmanager
-    async def live(self, station: str | None = None, join_only: bool = False) -> AsyncIterator[LiveCall]:
+    async def live(self, station: str | None = None, join_only: bool = False,
+                   cooldown: bool = True) -> AsyncIterator[LiveCall]:
         """A door station call for the live view (video, sound, and the user's microphone).
 
         The ringing / answered doorbell call if it is this station's, else our own call (which
         turns the station camera on). ``LiveCall.ended`` is set when that call ends. With
-        ``join_only``, :class:`~.sip.SipBusy` instead of calling the station.
+        ``join_only``, :class:`~.sip.SipBusy` instead of calling the station. ``cooldown=False``: call
+        even right after this station's last call ended (a viewer calling again on purpose).
         """
         station = station or self.devaddr
         if self._early and self.early_station == station:
@@ -784,7 +807,7 @@ class DoorGateway:
         if join_only and not (self.in_call and self._call.devaddr == station and not self._quiet_call):
             raise SipBusy(f"No live view of door station {station} to join")
         ended = self._live_ended.get(station)
-        if ended is not None and asyncio.get_running_loop().time() - ended < LIVE_COOLDOWN:
+        if cooldown and ended is not None and asyncio.get_running_loop().time() - ended < LIVE_COOLDOWN:
             raise SipBusy(f"The call of door station {station} just ended")
         async with self.session(station) as call:
             yield LiveCall(call.audio_pt, call.ended, call.add_video_listener, call.add_audio_listener,

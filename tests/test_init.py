@@ -856,7 +856,43 @@ async def test_one_camera_per_station(hass: HomeAssistant, certificate, mock_gat
         async with gateway.session("22"):  # the idle call to Tor 1 is ended first
             assert gateway.call_station == "22"
         assert _FakeCall.started == ["21", "22"]
+        async with gateway.session("21", quiet=True):  # an image refresh of Tor 1 ...
+            async with gateway.session("210"):  # ... gives way when someone opens a live view
+                assert gateway.call_station == "210"
+            with pytest.raises(SipBusy):  # a refresh does not take a watched call away
+                async with gateway.session("210"), gateway.session("22", quiet=True):
+                    pass
+        assert _FakeCall.started == ["21", "22", "21", "210"]
         await gateway.hangup()
+
+        # 23-12-2026: the refresh hung up the live view's fresh call right after giving way to it
+        live_up, release = asyncio.Event(), asyncio.Event()
+
+        async def watch_live() -> None:
+            async with gateway.session("210"):
+                live_up.set()
+                await release.wait()
+
+        async def snapshot(timeout: float = 15, station: str | None = None, quiet: bool = False) -> None:
+            async with gateway.session(station, quiet) as refresh_call:
+                snapshot.refresh_call = refresh_call
+                watcher = asyncio.create_task(watch_live())
+                await asyncio.sleep(0)  # the live view starts while the refresh still holds its call
+            snapshot.watcher = watcher  # the refresh is done before the live view counts as a user
+
+        with patch.object(gateway, "snapshot", snapshot):
+            await gateway.refresh_images(["21"])
+        await live_up.wait()
+        assert gateway.in_call and gateway.call_station == "210"  # the live view's call is still up
+        if gateway._linger:  # the refresh's linger (5 s) must not end the live view's call either
+            gateway._linger.cancel()
+            gateway._linger = asyncio.create_task(gateway._hangup_after(0, snapshot.refresh_call))
+            await asyncio.sleep(0.01)
+        assert gateway.in_call and gateway.call_station == "210"
+        release.set()
+        await snapshot.watcher
+        await gateway.hangup()
+        await asyncio.sleep(0)  # let the cancelled linger task finish
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -1100,6 +1136,10 @@ async def test_no_new_call_right_after_an_answered_call(
         session.assert_not_called()
         with pytest.raises(SipBusy, match="No live view"):  # other stations are not held up
             async with gateway.live("210", join_only=True):
+                pass
+        session.side_effect = SipError("called")
+        with pytest.raises(SipError, match="called"):  # a viewer calling again on purpose
+            async with gateway.live("212", cooldown=False):
                 pass
     await asyncio.sleep(0.15)
     with patch.object(gateway, "session") as session:
